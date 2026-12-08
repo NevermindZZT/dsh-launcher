@@ -48,9 +48,25 @@ public sealed class SshConnection : IDshConnection, IDisposable
     {
         _config = config;
         _runner = new SshRunner(config);
+        var logKey = SanitizeFilePart(string.IsNullOrWhiteSpace(config.Name)
+            ? $"{config.User}@{config.Host}_{config.Port}"
+            : config.Name);
         LogFile = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "DshLauncher", "logs", "ssh-web.log");
+            "DshLauncher", "logs", $"ssh-{logKey}.log");
+        try
+        {
+            if (File.Exists(LogFile) && new FileInfo(LogFile).Length > 1_000_000)
+                File.Move(LogFile, LogFile + ".1", overwrite: true);
+        }
+        catch { }
+    }
+
+    private static string SanitizeFilePart(string raw)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var chars = raw.Trim().Select(c => invalid.Contains(c) || char.IsWhiteSpace(c) ? '_' : c).ToArray();
+        return chars.Length == 0 ? "default" : new string(chars);
     }
 
     /// <summary>本地端口是否空闲（可绑定）。</summary>
@@ -687,6 +703,19 @@ public sealed class SshConnection : IDshConnection, IDisposable
         var version = await GetInstalledVersionAsync();
         Log($"测试连接结果: dsh={(version ?? "未安装")}");
         return $"SSH 连接正常 · 远端 dsh {(version ?? "未安装")}";
+    }
+
+    /// <summary>读取远端服务器 ~/.dsh-launcher/dsh-web.log 的最近日志。</summary>
+    public Task<string> ReadRemoteDshLogTailAsync(int maxLines = 300, CancellationToken ct = default)
+    {
+        var lines = Math.Clamp(maxLines, 20, 2000);
+        return Task.Run(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            return _runner.Exec(
+                $"if [ -f ~/.dsh-launcher/dsh-web.log ]; then tail -n {lines} ~/.dsh-launcher/dsh-web.log; else echo '[远端尚未生成 ~/.dsh-launcher/dsh-web.log]'; fi",
+                15);
+        }, ct);
     }
 
     // ── 状态与日志 ──

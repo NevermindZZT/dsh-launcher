@@ -39,6 +39,12 @@ public sealed class MainForm : Form
     private readonly List<LinkWindow> _linkWindows = new();
     private SettingsForm? _settingsWindow;
     private LauncherModalWindow? _launcherModal;
+    private Form? _modalOwner;
+    private IDshConnection? _modalAboutConnection;
+    private IDshConnection? _modalPluginConnection;
+    private string _currentLogSourceId = "local";
+    private int _logRequestId;
+    private readonly HashSet<IDshConnection> _logSubscribed = new();
     private NativeCaptionChrome? _captionChrome;
     private const string ShowEventName = "Local\\DshLauncher_ShowWindow";
     private EventWaitHandle? _showEvent;
@@ -60,12 +66,12 @@ public sealed class MainForm : Form
 
     // 启动加载覆盖层（dsh 启动/导航期间显示提示与动画）
     private readonly Panel _loadingOverlay = new() { Dock = DockStyle.Fill, BackColor = Color.FromArgb(18, 20, 24), Visible = true };
-    private readonly LoadingSpinner _spinner = new() { Size = new Size(56, 56) };
+    private readonly LoadingSpinner _spinner = new();
     private readonly Label _loadingText = new()
     {
         AutoSize = false,
         TextAlign = ContentAlignment.MiddleCenter,
-        Font = new Font("Segoe UI", 11f),
+        Font = UiScale.CreateUiFont(10.5f),
         ForeColor = Color.FromArgb(0x9E, 0x9E, 0x9E),
     };
 
@@ -95,6 +101,7 @@ public sealed class MainForm : Form
             }
         });
         _interactions.RefreshConnections(_connections.Connections);
+        SyncLogSubscriptions();
         _current = _connections.Local;
         Diag.Log($"connections: {_connections.Connections.Count} ({string.Join(", ", _connections.Connections.Select(c => c.DisplayName))})");
         Text = "DeepSeek Harness";
@@ -110,9 +117,13 @@ public sealed class MainForm : Form
         _web.DefaultBackgroundColor = initialPalette.WindowBack;
         // 默认大小按屏幕工作区自适应（约 92%），不再固定偏小
         var wa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1600, 1000);
-        Width = Math.Max(1280, (int)(wa.Width * 0.92));
-        Height = Math.Max(800, (int)(wa.Height * 0.92));
-        MinimumSize = new Size(1100, 720);
+        var initDpi = UiScale.GetDpiForPoint(new Point(wa.Left + wa.Width / 2, wa.Top + wa.Height / 2));
+        _spinner.Size = UiScale.Size(44, 44, initDpi);
+        var minW = Math.Min(wa.Width - UiScale.Px(32, initDpi), UiScale.Px(900, initDpi));
+        var minH = Math.Min(wa.Height - UiScale.Px(32, initDpi), UiScale.Px(620, initDpi));
+        MinimumSize = new Size(Math.Max(640, minW), Math.Max(480, minH));
+        Width = Math.Clamp((int)(wa.Width * 0.90), MinimumSize.Width, wa.Width);
+        Height = Math.Clamp((int)(wa.Height * 0.90), MinimumSize.Height, wa.Height);
         StartPosition = FormStartPosition.CenterScreen;
         RestoreWindowStateFor(this, ConnectionManager.IdOf(_current));
         Icon = LoadAppIcon();
@@ -145,14 +156,14 @@ public sealed class MainForm : Form
         Controls.Add(_loadingOverlay);
         CreateHandle();
         _captionChrome = NativeCaptionChrome.Attach(this, Icon);
-        _captionChrome.AddButton("设置", ShowSettingsForm);
-        _captionChrome.AddButton("Manager", () => _ = ShowManagerAsync());
+        _captionChrome.AddButton("设置", () => ShowSettingsForm(this));
+        _captionChrome.AddButton("Manager", () => _ = ShowManagerAsync(owner: this));
         _captionChrome.AddMenuButton("工具",
-            new CaptionMenuItem("日志", ShowLogForm),
-            new CaptionMenuItem("插件管理", ShowPluginsForm),
-            new CaptionMenuItem("SSH Remote", ShowConnectionPicker),
+            new CaptionMenuItem("日志", () => ShowLogForm(_connections.Local, this)),
+            new CaptionMenuItem("插件管理", () => ShowPluginsForm(_connections.Local, this)),
+            new CaptionMenuItem("SSH Remote", () => ShowConnectionPicker(this)),
             new CaptionMenuItem("重启 dsh", () => _ = RestartHostAsync()));
-        _captionChrome.AddButton("关于", () => _ = ShowAboutAsync());
+        _captionChrome.AddButton("关于", () => _ = ShowAboutAsync(connection: _connections.Local, owner: this));
 
         // 托盘：全部控制入口
         _tray = new NotifyIcon
@@ -301,21 +312,52 @@ public sealed class MainForm : Form
     }
 
     /// <summary>默认 Ctrl+Shift+7：弹出连接选择器，列出可连接的服务器，选择后连接/打开窗口。</summary>
-    public void ShowConnectionPicker()
+    public void ShowConnectionPicker() => ShowConnectionPicker(null);
+
+    public void ShowConnectionPicker(Form? owner)
     {
         // 打开前同步最新连接配置（设置中添加的服务器立即生效）。
         // 即使当前没有 SSH 连接也必须打开空列表弹窗，否则用户无法进入「新增 SSH」。
-        _connections.SyncFrom(_settings); _interactions.RefreshConnections(_connections.Connections);
-        ShowMainModal("ssh", SshModalPayload());
+        _connections.SyncFrom(_settings);
+        _interactions.RefreshConnections(_connections.Connections);
+        SyncLogSubscriptions();
+        ShowMainModal("ssh", SshModalPayload(), owner);
     }
 
-    internal object SshModalPayload() => new
+    internal object SshModalPayload()
     {
-        page = "ssh",
-        ssh = _settings.SshConnections.ToList(),
-        defaultConnection = _settings.DefaultConnection ?? "",
-        startupMode = _settings.StartupMode ?? AppSettings.StartupModeLocal
-    };
+        var live = _connections.Connections.OfType<SshConnection>().ToList();
+        return new
+        {
+            page = "ssh",
+            ssh = _settings.SshConnections.Select(cfg =>
+            {
+                var conn = live.FirstOrDefault(x => string.Equals(x.Config.Name, cfg.Name, StringComparison.Ordinal));
+                var state = conn?.State switch
+                {
+                    HostState.Running => "running",
+                    HostState.Starting => "starting",
+                    HostState.Failed => "failed",
+                    _ => "stopped",
+                };
+                return new
+                {
+                    cfg.Name,
+                    cfg.Host,
+                    cfg.Port,
+                    cfg.User,
+                    cfg.AuthMethod,
+                    cfg.KeyPath,
+                    cfg.LocalPort,
+                    cfg.RemotePort,
+                    cfg.AutoConnect,
+                    state,
+                };
+            }).ToList(),
+            defaultConnection = _settings.DefaultConnection ?? "",
+            startupMode = _settings.StartupMode ?? AppSettings.StartupModeLocal
+        };
+    }
 
     internal void SetDefaultSshConnection(string name)
     {
@@ -625,13 +667,13 @@ public sealed class MainForm : Form
             {
                 switch (action)
                 {
-                    case "settings": ShowSettingsForm(); break;
-                    case "logs": ShowLogForm(); break;
-                    case "plugins": ShowPluginsForm(); break;
-                    case "ssh": ShowConnectionPicker(); break;
-                    case "manager": _ = ShowManagerAsync(); break;
+                    case "settings": ShowSettingsForm(this); break;
+                    case "logs": ShowLogForm(_connections.Local, this); break;
+                    case "plugins": ShowPluginsForm(_connections.Local, this); break;
+                    case "ssh": ShowConnectionPicker(this); break;
+                    case "manager": _ = ShowManagerAsync(owner: this); break;
                     case "restart": _ = RestartHostAsync(); break;
-                    case "about": _ = ShowAboutAsync(); break;
+                    case "about": _ = ShowAboutAsync(connection: _connections.Local, owner: this); break;
                 }
             });
         };
@@ -714,10 +756,10 @@ public sealed class MainForm : Form
     {
         if (_startupAuthNoticeShown || _quitting) return;
         _startupAuthNoticeShown = true;
-        SafeUi(() =>
+        Action show = () =>
         {
             HideLoading();
-            if (_quitting) return;
+            if (_quitting || IsDisposed) return;
             using var dialog = new DshStartupTokenDialog();
             var result = dialog.ShowDialog(this);
             var token = dialog.Token;
@@ -753,7 +795,9 @@ public sealed class MainForm : Form
                 MessageBox.Show(this, DshStartupAuthMessages.TokenRetryFailed, DshStartupAuthMessages.Title,
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
-        });
+        };
+        if (IsHandleCreated) BeginInvoke(show);
+        else SafeUi(show);
     }
 
     /// <summary>拦截 dsh 外部链接：按设置打开独立 WebView2 或系统浏览器。</summary>
@@ -890,12 +934,12 @@ public sealed class MainForm : Form
     private bool HandleShortcut(Keys keyData)
     {
         if (ShortcutMatches("restart", keyData)) { _ = RestartHostAsync(); return true; }
-        if (ShortcutMatches("logs", keyData)) { ShowLogForm(); return true; }
-        if (ShortcutMatches("plugins", keyData)) { ShowPluginsForm(); return true; }
-        if (ShortcutMatches("settings", keyData)) { ShowSettingsForm(); return true; }
-        if (ShortcutMatches("manager", keyData)) { _ = ShowManagerAsync(); return true; }
+        if (ShortcutMatches("logs", keyData)) { ShowLogForm(_connections.Local, this); return true; }
+        if (ShortcutMatches("plugins", keyData)) { ShowPluginsForm(_connections.Local, this); return true; }
+        if (ShortcutMatches("settings", keyData)) { ShowSettingsForm(this); return true; }
+        if (ShortcutMatches("manager", keyData)) { _ = ShowManagerAsync(owner: this); return true; }
         if (ShortcutMatches("quit", keyData)) { OnQuit(); return true; }
-        if (ShortcutMatches("connections", keyData)) { ShowConnectionPicker(); return true; }
+        if (ShortcutMatches("connections", keyData)) { ShowConnectionPicker(this); return true; }
         return false;
     }
 
@@ -920,26 +964,176 @@ public sealed class MainForm : Form
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern short GetKeyState(int nVirtKey);
 
-    /// <summary>打开（或聚焦）宿主日志窗口。</summary>
-    private void ShowLogForm() => ShowMainModal("logs", new { page = "logs", history = ReadLocalHistory() });
+    private sealed record LogSourceDescriptor(string Id, string Label, string Kind, string LogFile, IDshConnection? Connection);
+
+    private void SyncLogSubscriptions()
+    {
+        foreach (var conn in _connections.Connections)
+        {
+            if (!_logSubscribed.Add(conn)) continue;
+            var captured = conn;
+            captured.LogLine += line => OnConnectionLogLine(captured, line);
+        }
+    }
+
+    private void OnConnectionLogLine(IDshConnection conn, string line)
+    {
+        if (_quitting || IsDisposed) return;
+        var sourceId = LogSourceIdOf(conn);
+        SafeUi(() => _launcherModal?.AppendLogLine(sourceId, line));
+    }
+
+    internal void NotifyManagerLogLine(string targetKey, string line)
+    {
+        if (_quitting || IsDisposed) return;
+        var sourceId = "manager:" + targetKey;
+        SafeUi(() => _launcherModal?.AppendLogLine(sourceId, line));
+    }
+
+    private static string LogSourceIdOf(IDshConnection conn) =>
+        conn is SshConnection sc ? "ssh:" + sc.Config.Name : "local";
+
+    private IReadOnlyList<LogSourceDescriptor> GetLogSources()
+    {
+        var list = new List<LogSourceDescriptor>
+        {
+            new("local", "本地 DSH", "local", _connections.Local.LogFile, _connections.Local)
+        };
+        foreach (var sc in _connections.Connections.OfType<SshConnection>())
+        {
+            list.Add(new LogSourceDescriptor("ssh:" + sc.Config.Name, "SSH · " + sc.DisplayName, "ssh", sc.LogFile, sc));
+        }
+        foreach (var mw in _managerWindows.Where(w => !w.IsDisposed))
+        {
+            list.Add(new LogSourceDescriptor("manager:" + mw.TargetKey, "Manager · " + mw.DisplayName, "manager", mw.LogFile, null));
+        }
+        return list;
+    }
+
+    private string ResolveActiveLogSourceId()
+    {
+        if (Form.ActiveForm is ConnectionWindow cw && !cw.IsDisposed)
+            return LogSourceIdOf(cw.Connection);
+        if (Form.ActiveForm is ManagerConnectionWindow mw && !mw.IsDisposed)
+            return "manager:" + mw.TargetKey;
+        if (Form.ActiveForm == this && Visible && ShowInTaskbar && Opacity > 0.01)
+            return "local";
+        var visibleRemote = _remoteWindows.LastOrDefault(w => w.Visible && !w.IsDisposed);
+        if (visibleRemote != null && !(Visible && ShowInTaskbar && Opacity > 0.01))
+            return LogSourceIdOf(visibleRemote.Connection);
+        return "local";
+    }
+
+    private static string ReadFileTextSafe(string path)
+    {
+        try { return File.Exists(path) ? File.ReadAllText(path) : string.Empty; }
+        catch { return string.Empty; }
+    }
+
+    private object BuildLogsPayload(LogSourceDescriptor source, string mode, string history)
+    {
+        var all = GetLogSources();
+        return new
+        {
+            page = "logs",
+            sourceId = source.Id,
+            sourceLabel = source.Label,
+            sourceKind = source.Kind,
+            logFile = mode == "remote" ? "~/.dsh-launcher/dsh-web.log" : source.LogFile,
+            logMode = mode,
+            sources = all.Select(x => new { id = x.Id, label = x.Label, kind = x.Kind }).ToList(),
+            history,
+        };
+    }
+
+    /// <summary>打开（或聚焦）宿主日志窗口，并默认关联到触发窗口对应的连接。</summary>
+    private void ShowLogForm(IDshConnection? connection = null, Form? owner = null, string? sourceIdOverride = null)
+    {
+        var sources = GetLogSources();
+        var targetId = !string.IsNullOrWhiteSpace(sourceIdOverride)
+            ? sourceIdOverride
+            : connection != null
+                ? LogSourceIdOf(connection)
+                : ResolveActiveLogSourceId();
+        var source = sources.FirstOrDefault(x => string.Equals(x.Id, targetId, StringComparison.OrdinalIgnoreCase)) ?? sources[0];
+        _currentLogSourceId = source.Id;
+        ShowMainModal("logs", BuildLogsPayload(source, "local", ReadFileTextSafe(source.LogFile)), owner, $"DshLauncher 运行日志 · {source.Label}");
+    }
+
+    private async Task SwitchOrRefreshLogsAsync(string? requestedSourceId, string? mode)
+    {
+        var reqId = Interlocked.Increment(ref _logRequestId);
+        var sources = GetLogSources();
+        var targetId = string.IsNullOrWhiteSpace(requestedSourceId) ? _currentLogSourceId : requestedSourceId;
+        var source = sources.FirstOrDefault(x => string.Equals(x.Id, targetId, StringComparison.OrdinalIgnoreCase)) ?? sources[0];
+        _currentLogSourceId = source.Id;
+        var normalizedMode = string.Equals(mode, "remote", StringComparison.OrdinalIgnoreCase) && source.Connection is SshConnection
+            ? "remote"
+            : "local";
+
+        if (normalizedMode == "remote" && source.Connection is SshConnection ssh)
+        {
+            ShowMainModal("logs", BuildLogsPayload(source, "remote", "正在通过 SSH 读取远端 ~/.dsh-launcher/dsh-web.log …"), _modalOwner, $"DshLauncher 运行日志 · {source.Label}");
+            string remoteText;
+            try { remoteText = await ssh.ReadRemoteDshLogTailAsync(400); }
+            catch (Exception ex) { remoteText = "[读取远端日志失败] " + ex.Message; }
+            if (reqId != Volatile.Read(ref _logRequestId) || IsDisposed || _quitting) return;
+            ShowMainModal("logs", BuildLogsPayload(source, "remote", remoteText), _modalOwner, $"DshLauncher 运行日志 · {source.Label}");
+            return;
+        }
+
+        ShowMainModal("logs", BuildLogsPayload(source, "local", ReadFileTextSafe(source.LogFile)), _modalOwner, $"DshLauncher 运行日志 · {source.Label}");
+    }
 
     /// <summary>打开（或聚焦）插件管理窗口。</summary>
-    private void ShowPluginsForm() => ShowMainModal("plugins", new { page = "plugins", plugins = ListLocalPlugins(), canManagePlugins = true });
-
-    /// <summary>打开关于窗口；检查按钮会并行检查 DshLauncher 与当前 dsh。</summary>
-    private async Task ShowAboutAsync(bool checkUpdates = false)
+    private void ShowPluginsForm(IDshConnection? connection = null, Form? owner = null, string? notice = null, string? error = null)
     {
+        var target = connection ?? _modalPluginConnection ?? _connections.Local;
+        _modalPluginConnection = target;
+        var isRemote = target.IsRemote;
+        var label = isRemote ? $"SSH · {target.DisplayName}" : "本地 DSH";
+        ShowMainModal("plugins", new
+        {
+            page = "plugins",
+            sourceId = LogSourceIdOf(target),
+            sourceLabel = label,
+            isRemote,
+            canManagePlugins = !isRemote,
+            plugins = isRemote ? Array.Empty<object>() : ListLocalPlugins(),
+            notice,
+            error,
+        }, owner, $"DshLauncher 插件管理 · {label}");
+    }
+
+    /// <summary>打开关于窗口；检查按钮会并行检查 DshLauncher 与目标连接的 dsh。</summary>
+    private async Task ShowAboutAsync(bool checkUpdates = false, IDshConnection? connection = null, Form? owner = null)
+    {
+        var target = connection ?? _modalAboutConnection ?? _connections.Local;
+        _modalAboutConnection = target;
+        var sourceLabel = target.IsRemote ? $"SSH · {target.DisplayName}" : "本地 DSH";
         var requestId = Interlocked.Increment(ref _aboutRequestId);
-        ShowMainModal("about", BuildAboutData("loading", null, null, null, checkUpdates, true));
+        ShowMainModal("about", BuildAboutData(sourceLabel, "loading", null, null, null, checkUpdates, true), owner, $"DshLauncher 关于 · {sourceLabel}");
 
         string? dshVersion = null;
         LauncherUpdater.UpdateCheckResult? launcherUpdate = null;
         DshUpdater.UpdateCheckResult? dshUpdate = null;
         if (checkUpdates)
         {
-            // 两个检查彼此独立并行执行，避免网络/进程探测串行叠加等待时间。
             var launcherTask = LauncherUpdater.CheckForUpdateAsync();
-            var dshTask = DshUpdater.CheckForUpdateAsync();
+            Task<DshUpdater.UpdateCheckResult> dshTask;
+            if (target.IsRemote)
+            {
+                dshTask = Task.Run(async () =>
+                {
+                    var installed = await target.GetInstalledVersionAsync();
+                    var latest = await DshUpdater.GetLatestVersionAsync();
+                    return DshUpdater.CreateCheckResult(installed, latest);
+                });
+            }
+            else
+            {
+                dshTask = DshUpdater.CheckForUpdateAsync();
+            }
             try { launcherUpdate = await launcherTask; }
             catch (Exception ex) { Diag.Log("检查 DshLauncher 更新失败: " + ex.Message); }
             try { dshUpdate = await dshTask; }
@@ -950,7 +1144,7 @@ public sealed class MainForm : Form
         {
             try
             {
-                dshVersion = await _host.GetInstalledVersionAsync();
+                dshVersion = await Task.Run(() => target.GetInstalledVersionAsync());
             }
             catch (Exception ex)
             {
@@ -959,10 +1153,11 @@ public sealed class MainForm : Form
         }
 
         if (IsDisposed || _quitting || requestId != Volatile.Read(ref _aboutRequestId)) return;
-        ShowMainModal("about", BuildAboutData(dshVersion == null ? "missing" : "ready", dshVersion, launcherUpdate, dshUpdate, false, true));
+        ShowMainModal("about", BuildAboutData(sourceLabel, dshVersion == null ? "missing" : "ready", dshVersion, launcherUpdate, dshUpdate, false, true), owner, $"DshLauncher 关于 · {sourceLabel}");
     }
 
     internal static object BuildAboutData(
+        string sourceLabel,
         string dshVersionState,
         string? dshVersion,
         LauncherUpdater.UpdateCheckResult? launcherUpdate,
@@ -1004,6 +1199,7 @@ public sealed class MainForm : Form
         return new
         {
             page = "about",
+            sourceLabel,
             version = VersionHelper.Current,
             projectUrl = LauncherUpdater.ProjectUrl,
             dshVersion,
@@ -1087,7 +1283,7 @@ public sealed class MainForm : Form
             "确认导入插件列表", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (confirm != DialogResult.Yes) return;
 
-        ShowLogForm();
+        ShowLogForm(_connections.Local, this);
         _host.AppendLog($">>> 导入插件列表: {dialog.FileName}");
         _host.AppendLog($"待安装插件: {items.Count} 个（按导出版本优先）");
         var succeeded = 0;
@@ -1133,7 +1329,7 @@ public sealed class MainForm : Form
                 _host.AppendLog("重启 dsh 失败: " + ex.Message);
             }
         }
-        ShowPluginsModal();
+        ShowPluginsForm(_connections.Local, this);
 
         var summary = $"导入完成：成功 {succeeded} 个，失败 {failed.Count} 个。";
         if (restartFailed) summary += "\n\ndsh 重启失败，请查看日志。";
@@ -1153,20 +1349,59 @@ public sealed class MainForm : Form
 
     internal void SaveSshConnection(SshConnectionConfig config, string? originalName = null)
     {
-        var old = !string.IsNullOrWhiteSpace(originalName)
-            ? _settings.SshConnections.FirstOrDefault(x => x.Name == originalName)
-            : _settings.SshConnections.FirstOrDefault(x => x.Name == config.Name);
-        if (old != null) _settings.SshConnections.Remove(old);
-        _settings.SshConnections.Add(config);
+        config.Name = string.IsNullOrWhiteSpace(config.Name)
+            ? $"{config.User.Trim()}@{config.Host.Trim()}"
+            : config.Name.Trim();
+        config.Host = config.Host.Trim();
+        config.User = config.User.Trim();
+        config.Port = config.Port > 0 ? config.Port : 22;
+        config.LocalPort = Math.Max(0, config.LocalPort);
+        config.RemotePort = Math.Max(0, config.RemotePort);
+        config.AuthMethod = string.Equals(config.AuthMethod, "password", StringComparison.OrdinalIgnoreCase) ? "password" : "key";
+        config.KeyPath = config.KeyPath?.Trim() ?? "";
+        config.Password = config.AuthMethod == "password" ? config.Password : null;
+        config.RemoteNode = config.RemoteNode?.Trim() ?? "";
+        config.RemoteDshBin = config.RemoteDshBin?.Trim() ?? "";
+
+        var matchName = !string.IsNullOrWhiteSpace(originalName) ? originalName : config.Name;
+        var oldIndex = _settings.SshConnections.FindIndex(x => string.Equals(x.Name, matchName, StringComparison.Ordinal));
+        if (oldIndex >= 0)
+        {
+            _settings.SshConnections[oldIndex] = config;
+        }
+        else
+        {
+            var dupIndex = _settings.SshConnections.FindIndex(x => string.Equals(x.Name, config.Name, StringComparison.Ordinal));
+            if (dupIndex >= 0) _settings.SshConnections[dupIndex] = config;
+            else _settings.SshConnections.Add(config);
+        }
+
+        if (!string.IsNullOrWhiteSpace(originalName) &&
+            string.Equals(_settings.StartupMode, AppSettings.StartupModeSsh, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(_settings.DefaultConnection, originalName, StringComparison.Ordinal))
+        {
+            _settings.DefaultConnection = config.Name;
+        }
+
         _settings.Save();
-        _connections.SyncFrom(_settings); _interactions.RefreshConnections(_connections.Connections);
+        _connections.SyncFrom(_settings);
+        _interactions.RefreshConnections(_connections.Connections);
+        SyncLogSubscriptions();
     }
 
     internal void DeleteSshConnection(string name)
     {
-        _settings.SshConnections.RemoveAll(x => x.Name == name);
+        _settings.SshConnections.RemoveAll(x => string.Equals(x.Name, name, StringComparison.Ordinal));
+        if (string.Equals(_settings.StartupMode, AppSettings.StartupModeSsh, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(_settings.DefaultConnection, name, StringComparison.Ordinal))
+        {
+            _settings.StartupMode = AppSettings.StartupModeLocal;
+            _settings.DefaultConnection = "";
+        }
         _settings.Save();
-        _connections.SyncFrom(_settings); _interactions.RefreshConnections(_connections.Connections);
+        _connections.SyncFrom(_settings);
+        _interactions.RefreshConnections(_connections.Connections);
+        SyncLogSubscriptions();
     }
 
     internal void OpenSshConnection(string name)
@@ -1175,20 +1410,11 @@ public sealed class MainForm : Form
         if (connection != null) ShowOrOpenRemoteWindow(connection);
     }
 
-    private string ReadLocalHistory()
-    {
-        try { return File.Exists(_connections.Local.LogFile) ? File.ReadAllText(_connections.Local.LogFile) : string.Empty; }
-        catch { return string.Empty; }
-    }
-
     private object ListLocalPlugins() => new PluginManager().ListPlugins();
 
-    private string ReadHistory() => ReadLocalHistory();
-
-    private void ShowPluginsModal() => ShowMainModal("plugins", new { page = "plugins", plugins = ListLocalPlugins(), canManagePlugins = true });
-
-    private async Task ShowManagerAsync(string? notice = null, string? error = null)
+    private async Task ShowManagerAsync(string? notice = null, string? error = null, Form? owner = null)
     {
+        var modalOwner = owner ?? _modalOwner;
         var requestId = Interlocked.Increment(ref _managerRequestId);
         var initial = new ManagerDashboardSnapshot
         {
@@ -1198,7 +1424,7 @@ public sealed class MainForm : Form
             Notice = notice ?? (string.IsNullOrWhiteSpace(error) ? "正在连接 manager…" : null),
             Error = error,
         };
-        ShowMainModal("manager", BuildManagerModalData(initial));
+        ShowMainModal("manager", BuildManagerModalData(initial), modalOwner);
 
         ManagerDashboardSnapshot snapshot;
         try
@@ -1231,7 +1457,7 @@ public sealed class MainForm : Form
             };
         if (snapshot.Authenticated) EnsureManagerInteractionStream();
         if (requestId == Volatile.Read(ref _managerRequestId) && !_quitting && !IsDisposed)
-            ShowMainModal("manager", BuildManagerModalData(snapshot));
+            ShowMainModal("manager", BuildManagerModalData(snapshot), modalOwner);
     }
 
     private object BuildManagerModalData(ManagerDashboardSnapshot snapshot)
@@ -1365,16 +1591,19 @@ public sealed class MainForm : Form
         }
     }
 
-    internal Task ShowManagerFromChildAsync() => ShowManagerAsync();
+    internal Task ShowManagerFromChildAsync(Form? owner = null) => ShowManagerAsync(owner: owner);
 
     /// <summary>供 SSH/manager 子窗口打开唯一的本机 Launcher 设置页。</summary>
-    internal void ShowSettingsFromChild() => ShowSettingsForm();
+    internal void ShowSettingsFromChild(Form? owner = null) => ShowSettingsForm(owner);
 
-    internal void ShowAboutFromChild() => _ = ShowAboutAsync();
+    internal void ShowAboutFromChild(IDshConnection? connection = null, Form? owner = null) =>
+        _ = ShowAboutAsync(connection: connection ?? _connections.Local, owner: owner);
 
-    internal void ShowLogsFromChild() => ShowLogForm();
+    internal void ShowLogsFromChild(IDshConnection? connection = null, Form? owner = null, string? sourceIdOverride = null) =>
+        ShowLogForm(connection, owner, sourceIdOverride);
 
-    internal void ShowPluginsFromChild() => ShowPluginsForm();
+    internal void ShowPluginsFromChild(IDshConnection? connection = null, Form? owner = null) =>
+        ShowPluginsForm(connection ?? _connections.Local, owner);
 
     private static string GetPayloadString(JsonElement payload, string name)
     {
@@ -1385,26 +1614,43 @@ public sealed class MainForm : Form
             : "";
     }
 
-    /// <summary>显示主窗口并在 UI 队列中打开本地 modal，避免隐藏窗口上的 WebView 调用。</summary>
-    private void ShowMainModal(string page, object? data = null)
+    private static bool IsUsableOwner(Form? owner) =>
+        owner is { IsDisposed: false, Visible: true, ShowInTaskbar: true } &&
+        owner.WindowState != FormWindowState.Minimized &&
+        owner.Opacity > 0.01;
+
+    /// <summary>显示独立的 Launcher WebView2 弹窗，关联触发窗口并保证隐藏主窗体不作为 Owner。</summary>
+    private void ShowMainModal(string page, object? data = null, Form? owner = null, string? customTitle = null)
     {
         SafeUi(() =>
         {
             if (IsDisposed || Disposing) return;
+            if (owner != null) _modalOwner = owner;
+            var effectiveOwner = IsUsableOwner(_modalOwner) ? _modalOwner : (IsUsableOwner(this) ? this : null);
+
             if (_launcherModal is not { IsDisposed: false })
             {
-                _launcherModal = new LauncherModalWindow(_settings);
+                _launcherModal = new LauncherModalWindow(_settings, OpenExternalLink);
                 _launcherModal.BrowserMessage += HandleStandaloneModalMessage;
                 _launcherModal.FormClosed += (_, _) =>
                 {
                     _launcherModal = null;
+                    _modalOwner = null;
                     OnChildWindowClosed();
                 };
-                _launcherModal.Open(page, data);
-                _launcherModal.Show(this);
+                _launcherModal.Open(page, data, customTitle);
+                if (effectiveOwner != null) _launcherModal.Show(effectiveOwner);
+                else _launcherModal.Show();
             }
-            else _launcherModal.Open(page, data);
-            _launcherModal.Show();
+            else
+            {
+                _launcherModal.Open(page, data, customTitle);
+                if (!_launcherModal.Visible)
+                {
+                    if (effectiveOwner != null) _launcherModal.Show(effectiveOwner);
+                    else _launcherModal.Show();
+                }
+            }
             _launcherModal.Activate();
         });
     }
@@ -1413,29 +1659,300 @@ public sealed class MainForm : Form
     {
         WebModalRouter.TryHandle(raw, (action, payload) =>
         {
-            if (action == "logs.clear") { try { File.WriteAllText(_host.LogFile, string.Empty); } catch { } ShowMainModal("logs", new { page = "logs", history = string.Empty }); }
-            else if (action == "plugins.open" || action == "plugins.list") ShowPluginsModal();
-            else if (action == "plugins.export") ExportPlugins();
-            else if (action == "plugins.import") _ = ImportPluginsAsync();
-            else if (action == "launcher.checkUpdate") _ = ShowAboutAsync(true);
-            else if (action == "dsh.update") _ = UpdateDshAsync();
-            else if (action == "manager.login") _ = LoginManagerAsync(payload);
-            else if (action == "manager.refresh") _ = ShowManagerAsync();
-            else if (action == "manager.logout") _ = LogoutManagerAsync();
-            else if (action == "manager.command") _ = RunManagerCommandAsync(payload);
-            else if (action == "manager.open") _ = OpenManagerInstanceAsync(payload);
-            else if (action == "ssh.form") ShowMainModal("ssh-edit", new { page = "ssh-edit", mode = "add", originalName = "", config = new SshConnectionConfig() });
-            else if (action == "ssh.connect" && payload.TryGetProperty("name", out var connect)) OpenSshConnection(connect.GetString() ?? "");
-            else if (action == "ssh.delete" && payload.TryGetProperty("name", out var remove)) { DeleteSshConnection(remove.GetString() ?? ""); ShowConnectionPicker(); }
-            else if (action == "ssh.setDefault" && payload.TryGetProperty("name", out var defName)) { SetDefaultSshConnection(defName.GetString() ?? ""); ShowConnectionPicker(); }
-            else if (action == "ssh.setDefaultLocal") { SetDefaultLocalConnection(); ShowConnectionPicker(); }
-            else if (action == "ssh.save") { var config = JsonSerializer.Deserialize<SshConnectionConfig>(payload.GetRawText(), new JsonSerializerOptions { PropertyNameCaseInsensitive = true }); var original = payload.TryGetProperty("originalName", out var existing) ? existing.GetString() : null; if (config != null && !string.IsNullOrWhiteSpace(config.Host) && !string.IsNullOrWhiteSpace(config.User)) SaveSshConnection(config, original); ShowConnectionPicker(); }
-            else if (action.StartsWith("plugins.") && payload.ValueKind == JsonValueKind.Object) { var package = payload.TryGetProperty("package", out var item) ? item.GetString() : null; var verb = action[9..]; if (verb == "install" && !string.IsNullOrWhiteSpace(package)) _ = _host.RunPluginAsync(new[] { "add", package }, _host.AppendLog); else if (verb == "remove" && !string.IsNullOrWhiteSpace(package)) _ = _host.RunPluginAsync(new[] { "remove", package }, _host.AppendLog); else if (verb == "update") _ = _host.RunPluginAsync(string.IsNullOrWhiteSpace(package) ? new[] { "update" } : new[] { "update", package }, _host.AppendLog); }
+            switch (action)
+            {
+                case "logs.select":
+                case "logs.refresh":
+                    _ = SwitchOrRefreshLogsAsync(GetPayloadString(payload, "sourceId"), GetPayloadString(payload, "mode"));
+                    break;
+                case "logs.clear":
+                {
+                    var sourceId = GetPayloadString(payload, "sourceId");
+                    var sources = GetLogSources();
+                    var source = sources.FirstOrDefault(x => string.Equals(x.Id, sourceId, StringComparison.OrdinalIgnoreCase)) ?? sources[0];
+                    try { if (!string.IsNullOrWhiteSpace(source.LogFile)) File.WriteAllText(source.LogFile, string.Empty); } catch { }
+                    _ = SwitchOrRefreshLogsAsync(source.Id, "local");
+                    break;
+                }
+                case "logs.openDir":
+                {
+                    var sourceId = GetPayloadString(payload, "sourceId");
+                    var sources = GetLogSources();
+                    var source = sources.FirstOrDefault(x => string.Equals(x.Id, sourceId, StringComparison.OrdinalIgnoreCase)) ?? sources[0];
+                    OpenLogDirectory(source.LogFile);
+                    break;
+                }
+                case "plugins.open":
+                case "plugins.list":
+                {
+                    var target = ResolvePluginTarget(GetPayloadString(payload, "sourceId"));
+                    if (target.IsRemote) _ = RunPluginFromModalAsync(target, new[] { "list", "--depth", "0" }, refreshList: false);
+                    else ShowPluginsForm(target, _modalOwner);
+                    break;
+                }
+                case "plugins.export":
+                    ExportPlugins();
+                    break;
+                case "plugins.import":
+                    _ = ImportPluginsAsync();
+                    break;
+                case "plugins.install":
+                {
+                    var target = ResolvePluginTarget(GetPayloadString(payload, "sourceId"));
+                    var pkg = GetPayloadString(payload, "package").Trim();
+                    if (!string.IsNullOrWhiteSpace(pkg)) _ = RunPluginFromModalAsync(target, new[] { "add", pkg }, refreshList: true);
+                    break;
+                }
+                case "plugins.remove":
+                {
+                    var target = ResolvePluginTarget(GetPayloadString(payload, "sourceId"));
+                    var pkg = GetPayloadString(payload, "package").Trim();
+                    if (!string.IsNullOrWhiteSpace(pkg)) _ = RunPluginFromModalAsync(target, new[] { "remove", pkg }, refreshList: true);
+                    break;
+                }
+                case "plugins.update":
+                {
+                    var target = ResolvePluginTarget(GetPayloadString(payload, "sourceId"));
+                    var pkg = GetPayloadString(payload, "package").Trim();
+                    _ = RunPluginFromModalAsync(target, string.IsNullOrWhiteSpace(pkg) ? new[] { "update" } : new[] { "update", pkg }, refreshList: true);
+                    break;
+                }
+                case "launcher.checkUpdate":
+                    _ = ShowAboutAsync(checkUpdates: true, connection: _modalAboutConnection, owner: _modalOwner);
+                    break;
+                case "dsh.update":
+                    _ = UpdateDshAsync(_modalAboutConnection);
+                    break;
+                case "manager.login":
+                    _ = LoginManagerAsync(payload);
+                    break;
+                case "manager.refresh":
+                    _ = ShowManagerAsync(owner: _modalOwner);
+                    break;
+                case "manager.logout":
+                    _ = LogoutManagerAsync();
+                    break;
+                case "manager.command":
+                    _ = RunManagerCommandAsync(payload);
+                    break;
+                case "manager.open":
+                    _ = OpenManagerInstanceAsync(payload);
+                    break;
+                case "ssh.list":
+                    ShowMainModal("ssh", SshModalPayload(), _modalOwner);
+                    break;
+                case "ssh.form":
+                {
+                    var mode = GetPayloadString(payload, "mode");
+                    var name = GetPayloadString(payload, "name");
+                    var existing = string.Equals(mode, "edit", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(name)
+                        ? FindSshConnection(name)
+                        : null;
+                    var isEdit = existing != null;
+                    ShowMainModal("ssh-edit", new
+                    {
+                        page = "ssh-edit",
+                        mode = isEdit ? "edit" : "add",
+                        originalName = isEdit ? existing!.Name : "",
+                        config = existing ?? new SshConnectionConfig(),
+                        sshHosts = SshConfigParser.ParseHosts(),
+                    }, _modalOwner);
+                    break;
+                }
+                case "ssh.browseKey":
+                    BrowseSshKeyForModal();
+                    break;
+                case "ssh.generateKey":
+                    GenerateSshKeyForModal(payload);
+                    break;
+                case "ssh.copyPublicKey":
+                    CopySshPublicKeyForModal(payload);
+                    break;
+                case "ssh.test":
+                    _ = TestSshForModalAsync(payload);
+                    break;
+                case "ssh.connect":
+                {
+                    var name = GetPayloadString(payload, "name");
+                    if (!string.IsNullOrWhiteSpace(name)) OpenSshConnection(name);
+                    break;
+                }
+                case "ssh.delete":
+                {
+                    var name = GetPayloadString(payload, "name");
+                    if (!string.IsNullOrWhiteSpace(name)) DeleteSshConnection(name);
+                    ShowMainModal("ssh", SshModalPayload(), _modalOwner);
+                    break;
+                }
+                case "ssh.setDefault":
+                {
+                    var name = GetPayloadString(payload, "name");
+                    if (!string.IsNullOrWhiteSpace(name)) SetDefaultSshConnection(name);
+                    ShowMainModal("ssh", SshModalPayload(), _modalOwner);
+                    break;
+                }
+                case "ssh.setDefaultLocal":
+                    SetDefaultLocalConnection();
+                    ShowMainModal("ssh", SshModalPayload(), _modalOwner);
+                    break;
+                case "ssh.save":
+                {
+                    var config = JsonSerializer.Deserialize<SshConnectionConfig>(payload.GetRawText(), new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                    var original = GetPayloadString(payload, "originalName");
+                    if (config == null || string.IsNullOrWhiteSpace(config.Host) || string.IsNullOrWhiteSpace(config.User))
+                    {
+                        _launcherModal?.Notify("error", "请填写主机地址和用户名。");
+                        return;
+                    }
+                    SaveSshConnection(config, string.IsNullOrWhiteSpace(original) ? null : original);
+                    ShowMainModal("ssh", SshModalPayload(), _modalOwner);
+                    break;
+                }
+            }
         });
     }
 
+    private IDshConnection ResolvePluginTarget(string? sourceId)
+    {
+        if (!string.IsNullOrWhiteSpace(sourceId))
+        {
+            var match = GetLogSources().FirstOrDefault(x => string.Equals(x.Id, sourceId, StringComparison.OrdinalIgnoreCase))?.Connection;
+            if (match != null) return match;
+        }
+        return _modalPluginConnection ?? _connections.Local;
+    }
+
+    private async Task RunPluginFromModalAsync(IDshConnection target, string[] args, bool refreshList)
+    {
+        var cmdLine = ">>> dsh plugin --profile web " + string.Join(" ", args);
+        target.AppendLog(cmdLine);
+        _launcherModal?.AppendPluginOutput(cmdLine);
+        try
+        {
+            var code = await target.RunPluginAsync(args, line =>
+            {
+                target.AppendLog(line);
+                SafeUi(() => _launcherModal?.AppendPluginOutput(line));
+            });
+            var statusLine = code == 0 ? "命令执行完成 (exit 0)" : $"命令执行失败 (exit {code})";
+            SafeUi(() =>
+            {
+                _launcherModal?.AppendPluginOutput(statusLine);
+                if (refreshList && _launcherModal is { IsDisposed: false, Visible: true, CurrentPage: "plugins" })
+                {
+                    ShowPluginsForm(target, _modalOwner,
+                        notice: code == 0 ? "插件操作完成（重启 dsh 后生效）。" : null,
+                        error: code == 0 ? null : $"插件命令失败（exit {code}），详见上方输出。");
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            target.AppendLog("[err] " + ex.Message);
+            SafeUi(() => _launcherModal?.AppendPluginOutput("[err] " + ex.Message));
+        }
+    }
+
+    private void OpenLogDirectory(string logFile)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(logFile);
+            if (string.IsNullOrWhiteSpace(dir)) dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DshLauncher", "logs");
+            Directory.CreateDirectory(dir);
+            if (!string.IsNullOrWhiteSpace(logFile) && File.Exists(logFile))
+                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{logFile}\"") { UseShellExecute = true });
+            else
+                Process.Start(new ProcessStartInfo("explorer.exe", dir) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            _launcherModal?.Notify("error", "打开日志目录失败：" + ex.Message);
+        }
+    }
+
+    private void BrowseSshKeyForModal()
+    {
+        using var dialog = new OpenFileDialog { Title = "选择 SSH 私钥", Filter = "私钥文件 (*.pem;*.key;*)|*.pem;*.key;*|所有文件 (*.*)|*.*" };
+        var owner = _launcherModal is { IsDisposed: false, Visible: true } ? (IWin32Window)_launcherModal : this;
+        if (dialog.ShowDialog(owner) == DialogResult.OK)
+            _launcherModal?.SetSshKeyPath(dialog.FileName);
+    }
+
+    private void GenerateSshKeyForModal(JsonElement payload)
+    {
+        var requestedPath = GetPayloadString(payload, "path");
+        var overwrite = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("overwrite", out var ov) && ov.ValueKind == JsonValueKind.True;
+        var keyPath = string.IsNullOrWhiteSpace(requestedPath)
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh", "id_ed25519")
+            : requestedPath.Trim();
+        if (File.Exists(keyPath) && !overwrite)
+        {
+            _launcherModal?.Notify("confirm-key-overwrite", keyPath);
+            return;
+        }
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(keyPath)!);
+            var start = new ProcessStartInfo("ssh-keygen") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            start.ArgumentList.Add("-t"); start.ArgumentList.Add("ed25519");
+            start.ArgumentList.Add("-f"); start.ArgumentList.Add(keyPath);
+            start.ArgumentList.Add("-N"); start.ArgumentList.Add("");
+            start.ArgumentList.Add("-q");
+            using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动 ssh-keygen");
+            process.WaitForExit(30000);
+            if (process.ExitCode != 0 || !File.Exists(keyPath))
+                throw new InvalidOperationException("密钥生成失败，请检查 ssh-keygen 是否可用。");
+            _launcherModal?.SetSshKeyPath(keyPath);
+            _launcherModal?.Notify("info", "密钥已生成；请将同名 .pub 文件添加到服务器的 authorized_keys。");
+        }
+        catch (Exception ex)
+        {
+            _launcherModal?.Notify("error", ex.Message);
+        }
+    }
+
+    private void CopySshPublicKeyForModal(JsonElement payload)
+    {
+        var keyPath = GetPayloadString(payload, "path").Trim();
+        if (string.IsNullOrWhiteSpace(keyPath)) { _launcherModal?.Notify("error", "请先填写或生成私钥路径。"); return; }
+        var publicPath = keyPath.EndsWith(".pub", StringComparison.OrdinalIgnoreCase) ? keyPath : keyPath + ".pub";
+        try
+        {
+            if (!File.Exists(publicPath)) throw new FileNotFoundException("未找到公钥文件，请先生成密钥。", publicPath);
+            Clipboard.SetText(File.ReadAllText(publicPath).Trim());
+            _launcherModal?.Notify("info", "公钥已复制到剪贴板。");
+        }
+        catch (Exception ex)
+        {
+            _launcherModal?.Notify("error", ex.Message);
+        }
+    }
+
+    private async Task TestSshForModalAsync(JsonElement payload)
+    {
+        try
+        {
+            var config = JsonSerializer.Deserialize<SshConnectionConfig>(payload.GetRawText(), new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            if (config == null || string.IsNullOrWhiteSpace(config.Host) || string.IsNullOrWhiteSpace(config.User))
+            {
+                _launcherModal?.SetSshTestResult("请先填写 SSH 主机地址和用户名。", ok: false);
+                return;
+            }
+            var result = await new SshConnection(config).TestConnectionAsync() ?? "测试完成";
+            var ok = !result.StartsWith("连接失败", StringComparison.Ordinal);
+            SafeUi(() => _launcherModal?.SetSshTestResult(result, ok));
+        }
+        catch (Exception ex)
+        {
+            SafeUi(() => _launcherModal?.SetSshTestResult("测试失败：" + ex.Message, ok: false));
+        }
+    }
+
     /// <summary>打开设置窗口；保存后把设置应用到宿主。</summary>
-    private void ShowSettingsForm()
+    private void ShowSettingsForm() => ShowSettingsForm(null);
+
+    private void ShowSettingsForm(Form? owner)
     {
         if (_settingsWindow is { IsDisposed: false })
         {
@@ -1455,7 +1972,9 @@ public sealed class MainForm : Form
             if (window.DialogResult != DialogResult.OK) return;
             window.Apply();
             ApplyAgentQuestionHandling();
-            _connections.SyncFrom(_settings); _interactions.RefreshConnections(_connections.Connections);
+            _connections.SyncFrom(_settings);
+            _interactions.RefreshConnections(_connections.Connections);
+            SyncLogSubscriptions();
             _ = _managerAgent.RestartAsync();
             if (_host is HostSupervisor hs)
             {
@@ -1464,7 +1983,9 @@ public sealed class MainForm : Form
                     ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             }
         };
-        window.Show(this);
+        var effectiveOwner = IsUsableOwner(owner) ? owner : (IsUsableOwner(this) ? this : null);
+        if (effectiveOwner != null) window.Show(effectiveOwner);
+        else window.Show();
         window.Activate();
     }
 
@@ -1575,12 +2096,22 @@ public sealed class MainForm : Form
     }
 
     /// <summary>检查并更新 dsh（npm install -g @deepseek-ai/dsh@latest），完成后重启宿主。</summary>
-    private async Task UpdateDshAsync()
+    private async Task UpdateDshAsync(IDshConnection? connection = null)
     {
+        var target = connection ?? _host;
         DshUpdater.UpdateCheckResult check;
         try
         {
-            check = await DshUpdater.CheckForUpdateAsync();
+            if (target.IsRemote)
+            {
+                var installed = await Task.Run(() => target.GetInstalledVersionAsync());
+                var latest = await DshUpdater.GetLatestVersionAsync();
+                check = DshUpdater.CreateCheckResult(installed, latest);
+            }
+            else
+            {
+                check = await DshUpdater.CheckForUpdateAsync();
+            }
         }
         catch (Exception ex)
         {
@@ -1604,29 +2135,29 @@ public sealed class MainForm : Form
             "dsh 更新", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (res != DialogResult.Yes) return;
 
-        ShowLogForm();
-        _host.AppendLog(">>> npm install -g @deepseek-ai/dsh@latest");
+        ShowLogForm(target, _modalOwner);
+        target.AppendLog(">>> npm install -g @deepseek-ai/dsh@latest");
         try
         {
-            var code = await _host.UpdateDshAsync(line => _host.AppendLog(line));
+            var code = await target.UpdateDshAsync(line => target.AppendLog(line));
             if (code == 0)
             {
-                _host.AppendLog("dsh 更新成功，正在重启宿主…");
-                _pendingUpdate = null;
+                target.AppendLog("dsh 更新成功，正在重启宿主…");
+                if (!target.IsRemote) _pendingUpdate = null;
                 MessageBox.Show(this, "dsh 更新成功，正在重启宿主…", "更新完成",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
-                await RestartHostAsync();
+                await target.RestartAsync();
             }
             else
             {
-                _host.AppendLog($"更新失败（exit {code}）");
+                target.AppendLog($"更新失败（exit {code}）");
                 MessageBox.Show(this, "更新失败，详见日志窗口。可手动执行：npm install -g @deepseek-ai/dsh@latest",
                     "更新失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
         catch (Exception ex)
         {
-            _host.AppendLog("[err] " + ex.Message);
+            target.AppendLog("[err] " + ex.Message);
             MessageBox.Show(this, ex.Message, "更新失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
@@ -1833,10 +2364,10 @@ public sealed class MainForm : Form
 
         _trayMenuEntries.Add(new TrayMenuEntry(TrayLabel("重启宿主", "restart"), () => _ = RestartHostAsync()));
         _trayMenuEntries.Add(new TrayMenuEntry(string.Empty, separator: true));
-        _trayMenuEntries.Add(new TrayMenuEntry(TrayLabel("日志", "logs"), () => ShowMainModal("logs", new { page = "logs", history = ReadLocalHistory() })));
-        _trayMenuEntries.Add(new TrayMenuEntry(TrayLabel("插件管理", "plugins"), () => ShowMainModal("plugins", new { page = "plugins", plugins = ListLocalPlugins(), canManagePlugins = true })));
-        _trayMenuEntries.Add(new TrayMenuEntry(TrayLabel("设置", "settings"), ShowSettingsForm));
-        _trayMenuEntries.Add(new TrayMenuEntry(TrayLabel("dsh-manager", "manager"), () => _ = ShowManagerAsync()));
+        _trayMenuEntries.Add(new TrayMenuEntry(TrayLabel("日志", "logs"), () => ShowLogForm(null, null, ResolveActiveLogSourceId())));
+        _trayMenuEntries.Add(new TrayMenuEntry(TrayLabel("插件管理", "plugins"), () => ShowPluginsForm(_connections.Local, null)));
+        _trayMenuEntries.Add(new TrayMenuEntry(TrayLabel("设置", "settings"), () => ShowSettingsForm(null)));
+        _trayMenuEntries.Add(new TrayMenuEntry(TrayLabel("dsh-manager", "manager"), () => _ = ShowManagerAsync(owner: null)));
         _trayMenuEntries.Add(new TrayMenuEntry(string.Empty, separator: true));
         _trayMenuEntries.Add(new TrayMenuEntry("更新 dsh…", () => _ = UpdateDshAsync()));
         _trayMenuEntries.Add(new TrayMenuEntry(string.Empty, separator: true));

@@ -276,13 +276,13 @@ internal sealed class NativeCaptionChrome : IDisposable
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
-            Padding = new Padding(8),
             Margin = new Padding(0),
         };
         private readonly IReadOnlyList<MenuEntry> _rootEntries;
         private ThemeHelper.Palette _palette;
         private IReadOnlyList<CaptionMenuItem>? _activeSubmenu;
         private Point _anchor;
+        private int _dpi = UiScale.BaseDpi;
 
         public NativeCaptionMenuWindow(NativeCaptionChrome owner, Form ownerForm, ThemeHelper.Palette palette, IReadOnlyList<MenuEntry> rootEntries)
         {
@@ -290,13 +290,16 @@ internal sealed class NativeCaptionChrome : IDisposable
             _ownerForm = ownerForm;
             _palette = palette;
             _rootEntries = rootEntries;
+            _anchor = Cursor.Position;
+            _dpi = UiScale.GetDpi(ownerForm, _anchor);
+
             FormBorderStyle = FormBorderStyle.None;
             AutoSize = true;
             AutoSizeMode = AutoSizeMode.GrowAndShrink;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
-            AutoScaleMode = AutoScaleMode.Dpi;
-            Font = new Font("Segoe UI", 10f);
+            AutoScaleMode = AutoScaleMode.None;
+            Font = UiScale.CreateUiFont(9.5f);
             TopMost = true;
             BackColor = palette.SurfaceAlt;
             Icon = LauncherIconTheme.Load(palette);
@@ -304,12 +307,22 @@ internal sealed class NativeCaptionChrome : IDisposable
             Controls.Add(_columns);
             Deactivate += (_, _) => { if (!IsDisposed) Close(); };
             Resize += (_, _) => UpdateRegion();
+            Paint += OnFormPaint;
+            DpiChanged += (_, e) =>
+            {
+                _dpi = e.DeviceDpiNew;
+                RebuildLayout();
+            };
             RebuildLayout();
         }
 
         public void ShowAt(Point point)
         {
             _anchor = point;
+            _dpi = UiScale.GetDpiForPoint(point);
+            if (!IsHandleCreated) CreateHandle();
+            Location = new Point(point.X, point.Y);
+            if (DeviceDpi > 0) _dpi = DeviceDpi;
             RebuildLayout();
             var area = Screen.FromPoint(point).WorkingArea;
             Location = ClampLocation(point, area);
@@ -326,17 +339,28 @@ internal sealed class NativeCaptionChrome : IDisposable
             Invalidate(true);
         }
 
+        private void OnFormPaint(object? sender, PaintEventArgs e)
+        {
+            if (Width <= 2 || Height <= 2) return;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using var pen = new Pen(_palette.Border, 1f);
+            using var path = RoundedPath(new Rectangle(0, 0, Width - 1, Height - 1), UiScale.Px(8, _dpi));
+            e.Graphics.DrawPath(pen, path);
+        }
+
         private void RebuildLayout()
         {
+            var dpi = _dpi;
             _columns.SuspendLayout();
             _columns.Controls.Clear();
-            var rootWidth = ColumnWidth(_rootEntries);
-            _columns.Controls.Add(CreateColumn(_rootEntries, rootWidth));
+            _columns.Padding = UiScale.Pad(5, 5, 5, 5, dpi);
+            var rootWidth = ColumnWidth(_rootEntries, dpi);
+            _columns.Controls.Add(CreateColumn(_rootEntries, rootWidth, dpi));
             if (_activeSubmenu is { } submenu)
             {
-                var separator = new Panel { Width = 6, Height = 1, Margin = new Padding(0), BackColor = Color.Transparent };
+                var separator = new Panel { Width = 1, Height = Math.Max(1, _columns.Height - UiScale.Px(10, dpi)), Margin = UiScale.Pad(4, 2, 4, 2, dpi), BackColor = _palette.Border };
                 _columns.Controls.Add(separator);
-                _columns.Controls.Add(CreateColumn(submenu.Select(x => new MenuEntry(x.Text, x.Action, null, false)).ToArray(), ColumnWidth(submenu)));
+                _columns.Controls.Add(CreateColumn(submenu.Select(x => new MenuEntry(x.Text, x.Action, null, false)).ToArray(), ColumnWidth(submenu, dpi), dpi));
             }
             _columns.ResumeLayout(true);
             PerformLayout();
@@ -344,14 +368,22 @@ internal sealed class NativeCaptionChrome : IDisposable
             if (IsHandleCreated && Visible) Location = ClampLocation(_anchor, Screen.FromPoint(_anchor).WorkingArea);
         }
 
-        private FlowLayoutPanel CreateColumn(IReadOnlyList<MenuEntry> entries, int width)
+        private FlowLayoutPanel CreateColumn(IReadOnlyList<MenuEntry> entries, int width, int dpi)
         {
             var column = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = new Padding(0), Padding = new Padding(0) };
+            var rowHeight = UiScale.Px(31, dpi);
+            var rowPad = UiScale.Pad(10, 0, 26, 0, dpi);
+            var rowMargin = UiScale.Pad(1, 1, 1, 1, dpi);
+            var sepMargin = UiScale.Pad(6, 4, 6, 4, dpi);
+            var chevronW = UiScale.Px(16, dpi);
+            var chevronRight = UiScale.Px(22, dpi);
+            var hover = _palette.WindowBack.GetBrightness() < 0.55f ? ThemeHelper.Lighten(_palette.Surface, 10) : ThemeHelper.Darken(_palette.Surface, 6);
+
             foreach (var entry in entries)
             {
                 if (entry.Separator)
                 {
-                    column.Controls.Add(new Panel { Width = width - 12, Height = 1, Margin = new Padding(6, 5, 6, 5), BackColor = _palette.Border });
+                    column.Controls.Add(new Panel { Width = Math.Max(40, width - UiScale.Px(12, dpi)), Height = 1, Margin = sepMargin, BackColor = _palette.Border });
                     continue;
                 }
                 var hasChildren = entry.Children is { Length: > 0 };
@@ -359,7 +391,7 @@ internal sealed class NativeCaptionChrome : IDisposable
                 {
                     Text = entry.Text,
                     Width = width,
-                    Height = 42,
+                    Height = rowHeight,
                     AutoSize = false,
                     FlatStyle = FlatStyle.Flat,
                     UseVisualStyleBackColor = false,
@@ -367,19 +399,18 @@ internal sealed class NativeCaptionChrome : IDisposable
                     BackColor = _palette.SurfaceAlt,
                     ForeColor = _palette.Text,
                     TextAlign = ContentAlignment.MiddleLeft,
-                    Padding = new Padding(16, 0, 16, 0),
-                    Margin = new Padding(2),
+                    Padding = rowPad,
+                    Margin = rowMargin,
                     TabStop = false,
                 };
                 var normal = _palette.SurfaceAlt;
-                var hover = _palette.WindowBack.GetBrightness() < 0.55f ? ThemeHelper.Lighten(_palette.Surface, 8) : ThemeHelper.Darken(_palette.Surface, 8);
                 button.MouseEnter += (_, _) => { button.BackColor = hover; button.Invalidate(); };
                 button.MouseLeave += (_, _) => { button.BackColor = normal; button.Invalidate(); };
                 if (hasChildren)
                 {
                     button.Paint += (_, e) =>
                     {
-                        var chevron = new Rectangle(button.ClientSize.Width - 28, 0, 18, button.ClientSize.Height);
+                        var chevron = new Rectangle(button.ClientSize.Width - chevronRight, 0, chevronW, button.ClientSize.Height);
                         TextRenderer.DrawText(e.Graphics, "›", button.Font, chevron, button.ForeColor,
                             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                     };
@@ -391,18 +422,23 @@ internal sealed class NativeCaptionChrome : IDisposable
             return column;
         }
 
-        private int ColumnWidth(IReadOnlyList<MenuEntry> entries)
+        private int ColumnWidth(IReadOnlyList<MenuEntry> entries, int dpi)
         {
             var max = 0;
+            using var g = IsHandleCreated ? CreateGraphics() : null;
             foreach (var entry in entries)
             {
+                if (entry.Separator) continue;
                 var text = entry.Text + (entry.Children is { Length: > 0 } ? "  ›" : "");
-                max = Math.Max(max, TextRenderer.MeasureText(text, Font).Width);
+                var measured = g != null
+                    ? TextRenderer.MeasureText(g, text, Font).Width
+                    : TextRenderer.MeasureText(text, Font).Width;
+                max = Math.Max(max, measured);
             }
-            return Math.Max(190, max + 60);
+            return Math.Max(UiScale.Px(156, dpi), max + UiScale.Px(42, dpi));
         }
 
-        private int ColumnWidth(IReadOnlyList<CaptionMenuItem> entries) => ColumnWidth(entries.Select(x => new MenuEntry(x.Text, x.Action, null, false)).ToArray());
+        private int ColumnWidth(IReadOnlyList<CaptionMenuItem> entries, int dpi) => ColumnWidth(entries.Select(x => new MenuEntry(x.Text, x.Action, null, false)).ToArray(), dpi);
 
         private Point ClampLocation(Point point, Rectangle area)
         {
@@ -412,7 +448,7 @@ internal sealed class NativeCaptionChrome : IDisposable
         private void UpdateRegion()
         {
             if (Width < 4 || Height < 4) return;
-            using var path = RoundedPath(new Rectangle(0, 0, Width - 1, Height - 1), 9);
+            using var path = RoundedPath(new Rectangle(0, 0, Width - 1, Height - 1), UiScale.Px(8, _dpi));
             var old = Region;
             Region = new Region(path);
             old?.Dispose();
@@ -421,7 +457,7 @@ internal sealed class NativeCaptionChrome : IDisposable
         private static GraphicsPath RoundedPath(Rectangle bounds, int radius)
         {
             var path = new GraphicsPath();
-            var d = Math.Min(radius * 2, Math.Min(bounds.Width, bounds.Height));
+            var d = Math.Min(Math.Max(2, radius * 2), Math.Min(bounds.Width, bounds.Height));
             path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
             path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
             path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);

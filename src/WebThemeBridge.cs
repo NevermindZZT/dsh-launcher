@@ -4,7 +4,9 @@ using Microsoft.Web.WebView2.WinForms;
 
 namespace DshLauncher;
 
-/// <summary>Applies an already-received dsh palette to an isolated Launcher WebView.</summary>
+/// <summary>
+/// 将当前 dsh 页面或系统调色板同步为隔离 WebView2 窗口的设计令牌（无 !important 样式覆盖）。
+/// </summary>
 internal static class WebThemeBridge
 {
     public static void Apply(WebView2 web, ThemeHelper.Palette palette)
@@ -12,57 +14,74 @@ internal static class WebThemeBridge
         var core = web.CoreWebView2;
         if (core == null) return;
 
+        var isDark = palette.WindowBack.GetBrightness() < 0.55f;
+        var surface = isDark
+            ? ThemeHelper.Lighten(palette.WindowBack, 7)
+            : Color.White;
+        var surface2 = isDark
+            ? ThemeHelper.Lighten(palette.Surface, 9)
+            : ThemeHelper.Darken(palette.Surface, 6);
+        var hover = isDark
+            ? ThemeHelper.Lighten(palette.Surface, 18)
+            : ThemeHelper.Darken(palette.Surface, 11);
+
         var payload = JsonSerializer.Serialize(new
         {
             background = Css(palette.WindowBack),
-            surface = Css(palette.Surface),
+            surface = Css(surface),
+            surface2 = Css(surface2),
             surfaceAlt = Css(palette.SurfaceAlt),
+            hover = Css(hover),
             text = Css(palette.Text),
             muted = Css(palette.MutedText),
             border = Css(palette.Border),
             accent = Css(palette.Accent),
             accentText = Css(ThemeHelper.ContrastingText(palette.Accent)),
-            hover = Css(palette.WindowBack.GetBrightness() < 0.55f ? ThemeHelper.Lighten(palette.Surface, 8) : palette.SurfaceAlt),
-            danger = palette.WindowBack.GetBrightness() < 0.55f ? "#ffb4ab" : "#b42318",
-            dark = palette.WindowBack.GetBrightness() < 0.55f,
+            danger = isDark ? "#f87171" : "#dc2626",
+            success = isDark ? "#4ade80" : "#16a34a",
+            warning = isDark ? "#fbbf24" : "#d97706",
+            dark = isDark,
         });
+
         var script = """
 (function(){
- var t=__THEME__,scheme=t.dark?'dark':'light';
- function apply(){
-  var root=document.documentElement;
-  var vars={'--dsh-launcher-bg':t.background,'--dsh-launcher-fg':t.text,'--dsh-launcher-accent':t.accent,'--bg':t.background,'--layer':t.surface,'--layer2':t.surfaceAlt,'--text':t.text,'--muted':t.muted,'--line':t.border,'--accent':t.accent,'--accentText':t.accentText,'--surface':t.surface,'--surfaceAlt':t.surfaceAlt,'--border':t.border};
-  Object.keys(vars).forEach(function(k){root.style.setProperty(k,vars[k])});root.style.colorScheme=scheme;
-  var style=document.getElementById('dsh-launcher-theme-bridge');
-  if(!style){style=document.createElement('style');style.id='dsh-launcher-theme-bridge';(document.head||document.documentElement).appendChild(style)}
-  style.textContent='html,body{background:'+t.background+' !important;color:'+t.text+' !important;color-scheme:'+scheme+' !important}'+
-   'body.dsh-interaction{background:'+t.surface+' !important;color:'+t.text+' !important}'+
-   'body,.app,main,.content{background:'+t.background+' !important;color:'+t.text+' !important}'+
-   'aside,.header,.card,.dialog,.list,.manager-card,.item,.plugin-select{background:'+t.surface+' !important;color:'+t.text+' !important;border-color:'+t.border+' !important}'+
-   'input,textarea,select,#dsh-modal input,#dsh-modal textarea,#dsh-modal select,#dsh-modal #logbox{background:'+t.surface+' !important;color:'+t.text+' !important;border-color:'+t.border+' !important}'+
-   'button,.button,#dsh-modal button{background:'+t.surfaceAlt+' !important;color:'+t.text+' !important;border-color:'+t.border+' !important}'+
-   'button.primary,.button.primary,.primary,#dsh-modal button.primary{background:'+t.accent+' !important;color:'+t.accentText+' !important;border-color:'+t.accent+' !important}'+
-   '.entry{background:'+t.surface+' !important;color:'+t.text+' !important;border-color:'+t.border+' !important}'+
-   'button:hover,.button:hover,.entry:hover,.nav a:hover{background:'+t.hover+' !important;color:'+t.text+' !important}'+
-   'input[type=checkbox],input[type=radio]{accent-color:'+t.accent+' !important}'+
-   '.muted,.hint,.subtitle,.manager-muted,.status,.notice,.header,.detail,.source,.desc{color:'+t.muted+' !important}'+
-   '.back{background:rgba(0,0,0,'+(t.dark?'.58':'.18')+') !important;color:'+t.text+' !important}'+
-   '.card{background:'+t.surface+' !important;color:'+t.text+' !important;border-color:'+t.border+' !important}'+
-   '.choice{background:'+t.surface+' !important;color:'+t.text+' !important;border-color:'+t.border+' !important}'+
-   '.action{background:'+t.surfaceAlt+' !important;color:'+t.text+' !important;border-color:'+t.border+' !important}'+
-   '.choice:hover,.choice.sel{background:'+t.hover+' !important;color:'+t.text+' !important}'+
-   'textarea{background:'+t.surface+' !important;color:'+t.text+' !important;border-color:'+t.border+' !important}'+
-   '.error{color:'+t.danger+' !important}'+
-   '#dsh-modal,#dsh-modal .card,#dsh-modal .standalone{background:'+t.background+' !important;color:'+t.text+' !important;border-color:'+t.border+' !important}'+
-   '#dsh-modal .manager-card,#dsh-modal .item,#dsh-modal .plugin-row,#dsh-modal .plugin-select{background:'+t.surface+' !important;color:'+t.text+' !important;border-color:'+t.border+' !important}'+
-   '#dsh-modal .plugin-select b,#dsh-modal .plugin-select small{color:'+t.text+' !important}'+
-   'html::-webkit-scrollbar,body::-webkit-scrollbar,.card::-webkit-scrollbar,.list::-webkit-scrollbar,#dsh-modal .card::-webkit-scrollbar,#dsh-modal #logbox::-webkit-scrollbar{width:12px;height:12px}'+
-   'html::-webkit-scrollbar-track,body::-webkit-scrollbar-track,.card::-webkit-scrollbar-track,.list::-webkit-scrollbar-track,#dsh-modal .card::-webkit-scrollbar-track,#dsh-modal #logbox::-webkit-scrollbar-track{background:'+t.background+' !important}'+
-   'html::-webkit-scrollbar-thumb,body::-webkit-scrollbar-thumb,.card::-webkit-scrollbar-thumb,.list::-webkit-scrollbar-thumb,#dsh-modal .card::-webkit-scrollbar-thumb,#dsh-modal #logbox::-webkit-scrollbar-thumb{background:'+t.surfaceAlt+' !important;border:3px solid '+t.background+' !important;border-radius:999px}';
- }
- apply();setTimeout(apply,0);setTimeout(apply,80);
+  var t = __THEME__;
+  var scheme = t.dark ? 'dark' : 'light';
+  var root = document.documentElement;
+  var vars = {
+    '--bg': t.background,
+    '--bg-glow': 'color-mix(in srgb, ' + t.accent + ' ' + (t.dark ? '11%' : '8%') + ', transparent)',
+    '--surface': t.surface,
+    '--surface-2': t.surface2,
+    '--surfaceAlt': t.surfaceAlt,
+    '--surface-hover': t.hover,
+    '--text': t.text,
+    '--text-muted': t.muted,
+    '--muted': t.muted,
+    '--border': 'color-mix(in srgb, ' + t.text + ' ' + (t.dark ? '10%' : '12%') + ', transparent)',
+    '--border-strong': 'color-mix(in srgb, ' + t.text + ' ' + (t.dark ? '18%' : '22%') + ', transparent)',
+    '--inner-highlight': t.dark ? 'rgba(255,255,255,.045)' : 'rgba(255,255,255,.75)',
+    '--shadow-card': t.dark ? '0 8px 24px rgba(0,0,0,.22)' : '0 4px 16px rgba(15,23,42,.06)',
+    '--accent': t.accent,
+    '--accent-text': t.accentText,
+    '--accent-soft': 'color-mix(in srgb, ' + t.accent + ' 15%, transparent)',
+    '--danger': t.danger,
+    '--danger-soft': 'color-mix(in srgb, ' + t.danger + ' 14%, transparent)',
+    '--success': t.success,
+    '--success-soft': 'color-mix(in srgb, ' + t.success + ' 14%, transparent)',
+    '--warning': t.warning,
+    '--warning-soft': 'color-mix(in srgb, ' + t.warning + ' 14%, transparent)',
+    '--dsh-launcher-bg': t.background,
+    '--dsh-launcher-fg': t.text,
+    '--dsh-launcher-accent': t.accent
+  };
+  Object.keys(vars).forEach(function(k){ root.style.setProperty(k, vars[k]); });
+  root.style.colorScheme = scheme;
+  var old = document.getElementById('dsh-launcher-theme-bridge');
+  if (old) old.remove();
 })();
 """.Replace("__THEME__", payload, StringComparison.Ordinal);
+
         _ = core.ExecuteScriptAsync(script);
     }
 

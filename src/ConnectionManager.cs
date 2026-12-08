@@ -46,9 +46,12 @@ public sealed class ConnectionManager : IDisposable
         {
             if (string.IsNullOrEmpty(cfg.Host) || string.IsNullOrEmpty(cfg.User)) continue;
             var match = existingSsh.FirstOrDefault(s =>
-                s.Config.Name == cfg.Name && s.Config.Host == cfg.Host);
-            if (match != null) keep.Add(match);
-            else keep.Add(new SshConnection(cfg));
+                string.Equals(s.Config.Name, cfg.Name, StringComparison.Ordinal) &&
+                string.Equals(s.Config.Host, cfg.Host, StringComparison.OrdinalIgnoreCase));
+            if (match != null && (match.State != HostState.Stopped || SameConfig(match.Config, cfg)))
+                keep.Add(match);
+            else
+                keep.Add(new SshConnection(cfg));
         }
         // 已删除的连接：停止并释放
         foreach (var removed in _connections.Except(keep).ToList())
@@ -69,6 +72,21 @@ public sealed class ConnectionManager : IDisposable
             if (c is SshConnection sc && sc.Config?.AutoConnect != false) yield return c;
         }
     }
+
+    private static bool SameConfig(SshConnectionConfig a, SshConnectionConfig b) =>
+        string.Equals(a.Name, b.Name, StringComparison.Ordinal) &&
+        string.Equals(a.Host, b.Host, StringComparison.OrdinalIgnoreCase) &&
+        a.Port == b.Port &&
+        string.Equals(a.User, b.User, StringComparison.Ordinal) &&
+        string.Equals(a.AuthMethod, b.AuthMethod, StringComparison.Ordinal) &&
+        string.Equals(a.KeyPath, b.KeyPath, StringComparison.Ordinal) &&
+        string.Equals(a.Password, b.Password, StringComparison.Ordinal) &&
+        a.LocalPort == b.LocalPort &&
+        a.RemotePort == b.RemotePort &&
+        a.StopRemoteOnClose == b.StopRemoteOnClose &&
+        string.Equals(a.RemoteNode, b.RemoteNode, StringComparison.Ordinal) &&
+        string.Equals(a.RemoteDshBin, b.RemoteDshBin, StringComparison.Ordinal) &&
+        a.AutoConnect == b.AutoConnect;
 
     public void Dispose()
     {

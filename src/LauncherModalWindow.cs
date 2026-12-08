@@ -5,49 +5,105 @@ using Microsoft.Web.WebView2.WinForms;
 
 namespace DshLauncher;
 
-/// <summary>Standalone WebView2 host for Launcher tools; it never injects UI into the dsh document.</summary>
+/// <summary>独立弹窗宿主窗口（基于 WebView2，无注入脚本冲突，按目标显示器 DPI 精确缩放）。</summary>
 internal sealed class LauncherModalWindow : Form
 {
     private readonly AppSettings _settings;
+    private readonly Action<string>? _openExternalUrl;
     private readonly WebView2 _web = new() { Dock = DockStyle.Fill };
     private bool _ready;
     private bool _closing;
+    private bool _hasShownOnce;
     private string _page = "about";
     private object? _data;
     private ThemeHelper.Palette _palette = ThemeHelper.CurrentPagePalette;
 
     public event Action<string>? BrowserMessage;
 
-    public LauncherModalWindow(AppSettings settings)
+    public LauncherModalWindow(AppSettings settings, Action<string>? openExternalUrl = null)
     {
         _settings = settings;
+        _openExternalUrl = openExternalUrl;
         Text = "DshLauncher";
         StartPosition = FormStartPosition.Manual;
-        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleMode = AutoScaleMode.None;
         LauncherIconTheme.Attach(this);
         BackColor = _palette.WindowBack;
         _web.BackColor = BackColor;
         _web.DefaultBackgroundColor = BackColor;
         Controls.Add(_web);
-        ApplyPageSize("about");
+        ApplyPageSize("about", center: false);
+        DpiChanged += (_, _) => ApplyPageSize(_page, center: false);
         FormClosing += (_, _) => _closing = true;
         FormClosed += (_, _) => ThemeHelper.PagePaletteChanged -= OnPagePaletteChanged;
-        Shown += async (_, _) => { CenterInWorkArea(); await InitializeAsync(); };
+        Shown += async (_, _) =>
+        {
+            if (!_hasShownOnce)
+            {
+                _hasShownOnce = true;
+                CenterInWorkArea();
+            }
+            await InitializeAsync();
+        };
     }
 
-    public void Open(string page, object? data = null)
+    public string CurrentPage => _page;
+
+    public void Open(string page, object? data = null, string? customTitle = null)
     {
+        var pageChanged = !string.Equals(_page, page, StringComparison.OrdinalIgnoreCase);
         _page = page;
         _data = data;
-        Text = page switch { "logs" => "DshLauncher 日志", "plugins" => "DshLauncher 插件管理", "ssh" or "ssh-edit" => "DshLauncher SSH 连接", "manager" => "DshLauncher dsh-manager", "about" => "DshLauncher 关于", _ => "DshLauncher" };
-        ApplyPageSize(page);
+        Text = !string.IsNullOrWhiteSpace(customTitle)
+            ? customTitle
+            : page switch
+            {
+                "logs" => "DshLauncher 运行日志",
+                "plugins" => "DshLauncher 插件管理",
+                "ssh" or "ssh-edit" => "DshLauncher SSH 连接",
+                "manager" => "DshLauncher dsh-manager",
+                "about" => "DshLauncher 关于",
+                _ => "DshLauncher"
+            };
+        if (pageChanged || !Visible) ApplyPageSize(page, center: !Visible);
         if (_ready) Render();
+    }
+
+    public void AppendLogLine(string sourceId, string line)
+    {
+        if (!_ready || _closing || _web.CoreWebView2 == null || _page != "logs") return;
+        var script = $"if(window.__dshModalAppendLog)window.__dshModalAppendLog({JsonSerializer.Serialize(sourceId)},{JsonSerializer.Serialize(line)});";
+        _ = _web.CoreWebView2.ExecuteScriptAsync(script);
+    }
+
+    public void AppendPluginOutput(string line)
+    {
+        if (!_ready || _closing || _web.CoreWebView2 == null || _page != "plugins") return;
+        var script = $"if(window.__dshModalAppendPluginOutput)window.__dshModalAppendPluginOutput({JsonSerializer.Serialize(line)});";
+        _ = _web.CoreWebView2.ExecuteScriptAsync(script);
+    }
+
+    public void SetSshKeyPath(string path)
+    {
+        if (!_ready || _closing || _web.CoreWebView2 == null) return;
+        _ = _web.CoreWebView2.ExecuteScriptAsync($"if(window.__dshModalSetSshKey)window.__dshModalSetSshKey({JsonSerializer.Serialize(path)});");
+    }
+
+    public void SetSshTestResult(string text, bool ok)
+    {
+        if (!_ready || _closing || _web.CoreWebView2 == null) return;
+        _ = _web.CoreWebView2.ExecuteScriptAsync($"if(window.__dshModalSetSshTestResult)window.__dshModalSetSshTestResult({JsonSerializer.Serialize(text)},{(ok ? "true" : "false")});");
+    }
+
+    public void Notify(string kind, string text)
+    {
+        if (!_ready || _closing || _web.CoreWebView2 == null) return;
+        _ = _web.CoreWebView2.ExecuteScriptAsync($"if(window.__dshModalNotice)window.__dshModalNotice({JsonSerializer.Serialize(kind)},{JsonSerializer.Serialize(text)});");
     }
 
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        // Launcher surfaces intentionally follow dsh's dark theme rather than the system title-bar theme.
         ThemeHelper.PagePaletteChanged += OnPagePaletteChanged;
         ApplyWindowPalette(_palette);
     }
@@ -82,29 +138,46 @@ internal sealed class LauncherModalWindow : Form
 
     private void ApplyWebPalette() => WebThemeBridge.Apply(_web, _palette);
 
-    private void ApplyPageSize(string page)
+    private void ApplyPageSize(string page, bool center)
     {
-        var area = Screen.FromPoint(Cursor.Position).WorkingArea;
-        var max = new Size(Math.Max(640, area.Width - 32), Math.Max(480, area.Height - 32));
-        MaximumSize = max;
-        var target = page switch
+        var anchor = IsHandleCreated ? Location : Cursor.Position;
+        var dpi = IsHandleCreated ? UiScale.GetDpi(this) : UiScale.GetDpiForPoint(anchor);
+        var area = IsHandleCreated
+            ? Screen.FromHandle(Handle).WorkingArea
+            : Screen.FromPoint(anchor).WorkingArea;
+
+        var minW = Math.Min(UiScale.Px(480, dpi), Math.Max(340, area.Width - UiScale.Px(32, dpi)));
+        var minH = Math.Min(UiScale.Px(380, dpi), Math.Max(280, area.Height - UiScale.Px(32, dpi)));
+        var maxW = Math.Max(minW, area.Width - UiScale.Px(32, dpi));
+        var maxH = Math.Max(minH, area.Height - UiScale.Px(32, dpi));
+        MinimumSize = new Size(minW, minH);
+        MaximumSize = new Size(maxW, maxH);
+
+        var (logicalW, logicalH) = page switch
         {
-            "about" => new Size(820, 680),
-            "logs" => new Size(1120, 820),
-            "plugins" => new Size(1080, 800),
-            "manager" => new Size(780, 600),
-            "ssh" or "ssh-edit" => new Size(1040, 780),
-            _ => new Size(960, 720),
+            "about" => (520, 470),
+            "logs" => (860, 600),
+            "plugins" => (760, 580),
+            "manager" => (780, 600),
+            "ssh" => (680, 520),
+            "ssh-edit" => (640, 620),
+            _ => (720, 540),
         };
-        MinimumSize = new Size(640, 480);
-        Size = new Size(Math.Min(target.Width, max.Width), Math.Min(target.Height, max.Height));
-        if (IsHandleCreated) CenterInWorkArea();
+
+        Size = new Size(
+            Math.Clamp(UiScale.Px(logicalW, dpi), minW, maxW),
+            Math.Clamp(UiScale.Px(logicalH, dpi), minH, maxH));
+        if (center) CenterInWorkArea();
     }
 
     private void CenterInWorkArea()
     {
-        var area = Screen.FromPoint(Cursor.Position).WorkingArea;
-        Location = new Point(area.Left + Math.Max(0, (area.Width - Width) / 2), area.Top + Math.Max(0, (area.Height - Height) / 2));
+        var area = Owner is { IsDisposed: false, Visible: true }
+            ? Screen.FromHandle(Owner.Handle).WorkingArea
+            : Screen.FromPoint(Cursor.Position).WorkingArea;
+        Location = new Point(
+            area.Left + Math.Max(0, (area.Width - Width) / 2),
+            area.Top + Math.Max(0, (area.Height - Height) / 2));
     }
 
     private async Task InitializeAsync()
@@ -121,6 +194,20 @@ internal sealed class LauncherModalWindow : Form
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.IsStatusBarEnabled = false;
             core.WebMessageReceived += (_, e) => HandleWebMessage(e.TryGetWebMessageAsString());
+            core.NavigationStarting += (_, e) =>
+            {
+                if (e.Uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                    e.Uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                {
+                    e.Cancel = true;
+                    _openExternalUrl?.Invoke(e.Uri);
+                }
+            };
+            core.NewWindowRequested += (_, e) =>
+            {
+                e.Handled = true;
+                _openExternalUrl?.Invoke(e.Uri);
+            };
             await WebModalRouter.Install(_web);
             core.NavigationCompleted += (_, _) => { _ready = true; Render(); ApplyWebPalette(); };
             core.NavigateToString(Document);
@@ -137,20 +224,25 @@ internal sealed class LauncherModalWindow : Form
         {
             using var doc = JsonDocument.Parse(raw);
             var root = doc.RootElement;
-            if (root.TryGetProperty("type", out var type) && type.GetString() == "modal-size" &&
-                root.TryGetProperty("width", out var width) && root.TryGetProperty("height", out var height))
+            if (root.TryGetProperty("type", out var type) && type.GetString() == "modal" &&
+                root.TryGetProperty("action", out var act))
             {
-                ApplyContentSize(width.GetInt32(), height.GetInt32());
-                return;
+                var action = act.GetString();
+                if (action == "window.close")
+                {
+                    Close();
+                    return;
+                }
+                if (action == "openUrl" && root.TryGetProperty("payload", out var payload) &&
+                    payload.TryGetProperty("url", out var urlEl) && urlEl.GetString() is { Length: > 0 } url)
+                {
+                    _openExternalUrl?.Invoke(url);
+                    return;
+                }
             }
         }
         catch { }
         BrowserMessage?.Invoke(raw);
-    }
-
-    private void ApplyContentSize(int contentWidth, int contentHeight)
-    {
-        // Stable page presets deliberately prevent a visible large-to-small resize transition.
     }
 
     private void Render()
@@ -162,8 +254,9 @@ internal sealed class LauncherModalWindow : Form
     }
 
     private const string Document = """
-<!doctype html><html><head><meta charset="utf-8"><style>
-:root{color-scheme:dark;--dsh-launcher-bg:#202020;--dsh-launcher-fg:#f3f3f3;--dsh-launcher-accent:#60cdff}html,body{margin:0;width:100%;height:100%;background:#202020;color:#f3f3f3}#dsh-modal{display:block!important;background:#202020!important}#dsh-modal .backdrop{display:none!important}#dsh-modal .card{width:100%!important;max-width:none!important;height:100%!important;max-height:none!important;overflow:auto!important;background:#202020!important;color:#f3f3f3!important;border:0!important;border-radius:0!important;box-shadow:none!important}#dsh-modal .modal-header{padding:22px 26px 16px!important;border-color:#454545!important}#dsh-modal .modal-main{padding:20px 26px!important;min-height:100%}#dsh-modal fieldset{margin:0!important;padding:8px 0!important;border:0!important;background:transparent!important}#dsh-modal legend{padding:0!important;font-size:18px!important;font-weight:650!important}#dsh-modal #logbox{height:calc(100vh - 150px)!important;min-height:420px!important;max-height:none!important}#dsh-modal .modal-footer{padding:14px 26px 20px!important;border-color:#454545!important}#dsh-modal input,#dsh-modal textarea,#dsh-modal select{background:#1f1f1f!important;color:#f3f3f3!important;border-color:#5a5a5a!important;border-radius:8px!important}#dsh-modal button{background:#353535!important;color:#f3f3f3!important;border-color:#5a5a5a!important;border-radius:8px!important;min-height:34px!important}#dsh-modal button.primary{background:#60cdff!important;border-color:#60cdff!important;color:#00344d!important}#dsh-modal .manager-card,#dsh-modal .item{border-color:#4b4b4b!important;background:#2d2d2d!important;border-radius:10px!important}#dsh-modal .plugin-row{margin:0 0 10px!important;padding:0!important;border:0!important;background:transparent!important}#dsh-modal .plugin-select{padding:14px 16px!important;border:1px solid #4b4b4b!important;border-radius:10px!important;background:#2d2d2d!important}#dsh-modal .plugin-row.selected .plugin-select{border-color:#60cdff!important;background:#183646!important}#dsh-modal .folder-list{max-height:420px!important;background:#1f1f1f!important}#dsh-modal .folder-list button:hover,#dsh-modal .plugin-row.selected{background:#183646!important;color:#60cdff!important}
-</style></head><body><script>window.__dshLauncherStandaloneModal=true;</script></body></html>
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+:root{color-scheme:dark;--bg:#1c1d21;--text:#f3f4f6}
+html,body{margin:0;width:100%;height:100%;background:var(--bg);color:var(--text)}
+</style></head><body><div id="app"></div></body></html>
 """;
 }

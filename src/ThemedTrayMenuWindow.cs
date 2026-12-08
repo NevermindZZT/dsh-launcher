@@ -20,8 +20,8 @@ internal sealed class TrayMenuEntry
 }
 
 /// <summary>
-/// A real WinForms popup for the tray menu. Using Button controls instead of
-/// ToolStrip selection messages gives every row reliable hover feedback.
+/// 托盘右键菜单独立弹窗：使用原生 WinForms 按钮保证每行悬停反馈可靠，
+/// 并基于目标显示器 DPI 按 96-DPI 逻辑尺寸精确缩放。
 /// </summary>
 internal sealed class ThemedTrayMenuWindow : Form
 {
@@ -33,28 +33,37 @@ internal sealed class ThemedTrayMenuWindow : Form
         FlowDirection = FlowDirection.TopDown,
         WrapContents = false,
         Margin = new Padding(0),
-        Padding = new Padding(6),
     };
     private ThemeHelper.Palette _palette;
     private Point _anchor;
+    private int _dpi = UiScale.BaseDpi;
 
     public ThemedTrayMenuWindow(IReadOnlyList<TrayMenuEntry> entries, ThemeHelper.Palette palette)
     {
         _entries = entries;
         _palette = palette;
+        _anchor = Cursor.Position;
+        _dpi = UiScale.GetDpiForPoint(_anchor);
+
         FormBorderStyle = FormBorderStyle.None;
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
-        AutoScaleMode = AutoScaleMode.Dpi;
-        Font = new Font("Segoe UI", 10f);
+        AutoScaleMode = AutoScaleMode.None;
+        Font = UiScale.CreateUiFont(9.5f);
         TopMost = true;
         BackColor = palette.SurfaceAlt;
         DoubleBuffered = true;
         Controls.Add(_list);
         Deactivate += (_, _) => { if (!IsDisposed) Close(); };
         Resize += (_, _) => UpdateRegion();
+        Paint += OnFormPaint;
+        DpiChanged += (_, e) =>
+        {
+            _dpi = e.DeviceDpiNew;
+            RebuildLayout();
+        };
         ThemeHelper.PagePaletteChanged += OnPagePaletteChanged;
         FormClosed += (_, _) => ThemeHelper.PagePaletteChanged -= OnPagePaletteChanged;
         RebuildLayout();
@@ -63,6 +72,7 @@ internal sealed class ThemedTrayMenuWindow : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
+        if (DeviceDpi > 0) _dpi = DeviceDpi;
         UpdateRegion();
     }
 
@@ -75,6 +85,10 @@ internal sealed class ThemedTrayMenuWindow : Form
     public void ShowAt(Point point)
     {
         _anchor = point;
+        _dpi = UiScale.GetDpiForPoint(point);
+        if (!IsHandleCreated) CreateHandle();
+        Location = new Point(point.X, point.Y);
+        if (DeviceDpi > 0) _dpi = DeviceDpi;
         RebuildLayout();
         var area = Screen.FromPoint(point).WorkingArea;
         var x = point.X;
@@ -109,24 +123,44 @@ internal sealed class ThemedTrayMenuWindow : Form
         }
         catch
         {
-            // Theme changes can race with the tray popup closing.
+            // 菜单关闭与主题切换竞态时忽略
         }
+    }
+
+    private void OnFormPaint(object? sender, PaintEventArgs e)
+    {
+        if (Width <= 2 || Height <= 2) return;
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using var pen = new Pen(_palette.Border, 1f);
+        using var path = RoundedPath(new Rectangle(0, 0, Width - 1, Height - 1), UiScale.Px(8, _dpi));
+        e.Graphics.DrawPath(pen, path);
     }
 
     private void RebuildLayout()
     {
+        var dpi = _dpi;
         _list.SuspendLayout();
         _list.Controls.Clear();
-        var width = CalculateWidth();
+        _list.Padding = UiScale.Pad(5, 5, 5, 5, dpi);
+
+        var width = CalculateWidth(dpi);
+        var rowHeight = UiScale.Px(30, dpi);
+        var rowPad = UiScale.Pad(10, 0, 10, 0, dpi);
+        var rowMargin = UiScale.Pad(1, 1, 1, 1, dpi);
+        var sepMargin = UiScale.Pad(6, 4, 6, 4, dpi);
+        var sepWidth = Math.Max(40, width - UiScale.Px(12, dpi));
+        var isDark = _palette.WindowBack.GetBrightness() < 0.55f;
+        var hover = isDark ? ThemeHelper.Lighten(_palette.Surface, 10) : ThemeHelper.Darken(_palette.Surface, 6);
+
         foreach (var entry in _entries)
         {
             if (entry.IsSeparator)
             {
                 _list.Controls.Add(new Panel
                 {
-                    Width = width - 12,
+                    Width = sepWidth,
                     Height = 1,
-                    Margin = new Padding(6, 8, 6, 8),
+                    Margin = sepMargin,
                     BackColor = _palette.Border,
                 });
                 continue;
@@ -137,13 +171,13 @@ internal sealed class ThemedTrayMenuWindow : Form
                 Text = entry.Text,
                 Tag = entry,
                 Width = width,
-                Height = 38,
+                Height = rowHeight,
                 AutoSize = false,
                 FlatStyle = FlatStyle.Flat,
                 UseVisualStyleBackColor = false,
                 TextAlign = ContentAlignment.MiddleLeft,
-                Padding = new Padding(12, 0, 12, 0),
-                Margin = new Padding(2, 2, 2, 2),
+                Padding = rowPad,
+                Margin = rowMargin,
                 TabStop = false,
                 Enabled = entry.Enabled,
                 BackColor = _palette.SurfaceAlt,
@@ -151,9 +185,6 @@ internal sealed class ThemedTrayMenuWindow : Form
                 FlatAppearance = { BorderSize = 0 },
             };
             var normal = _palette.SurfaceAlt;
-            var hover = _palette.WindowBack.GetBrightness() < 0.55f
-                ? ThemeHelper.Lighten(_palette.Surface, 8)
-                : ThemeHelper.Darken(_palette.Surface, 8);
             button.MouseEnter += (_, _) =>
             {
                 if (button.Enabled) button.BackColor = hover;
@@ -172,15 +203,19 @@ internal sealed class ThemedTrayMenuWindow : Form
         UpdateRegion();
     }
 
-    private int CalculateWidth()
+    private int CalculateWidth(int dpi)
     {
         var max = 0;
+        using var g = IsHandleCreated ? CreateGraphics() : null;
         foreach (var entry in _entries)
         {
-            if (!entry.IsSeparator)
-                max = Math.Max(max, TextRenderer.MeasureText(entry.Text, Font).Width);
+            if (entry.IsSeparator) continue;
+            var measured = g != null
+                ? TextRenderer.MeasureText(g, entry.Text, Font).Width
+                : TextRenderer.MeasureText(entry.Text, Font).Width;
+            max = Math.Max(max, measured);
         }
-        return Math.Max(250, max + 48);
+        return Math.Max(UiScale.Px(188, dpi), max + UiScale.Px(34, dpi));
     }
 
     private Point ClampLocation(Point point, Rectangle area)
@@ -193,7 +228,7 @@ internal sealed class ThemedTrayMenuWindow : Form
     private void UpdateRegion()
     {
         if (!IsHandleCreated || Width <= 2 || Height <= 2) return;
-        using var path = RoundedPath(new Rectangle(0, 0, Width - 1, Height - 1), 10);
+        using var path = RoundedPath(new Rectangle(0, 0, Width - 1, Height - 1), UiScale.Px(8, _dpi));
         var next = new Region(path);
         var previous = Region;
         Region = next;
@@ -203,7 +238,7 @@ internal sealed class ThemedTrayMenuWindow : Form
     private static GraphicsPath RoundedPath(Rectangle bounds, int radius)
     {
         var path = new GraphicsPath();
-        var diameter = Math.Min(radius * 2, Math.Min(bounds.Width, bounds.Height));
+        var diameter = Math.Min(Math.Max(2, radius * 2), Math.Min(bounds.Width, bounds.Height));
         path.AddArc(bounds.X, bounds.Y, diameter, diameter, 180, 90);
         path.AddArc(bounds.Right - diameter, bounds.Y, diameter, diameter, 270, 90);
         path.AddArc(bounds.Right - diameter, bounds.Bottom - diameter, diameter, diameter, 0, 90);

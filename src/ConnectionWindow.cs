@@ -17,16 +17,15 @@ public sealed class ConnectionWindow : Form
     private readonly BrowserDshInteractionReplyTracker _browserInteractionReplies = new();
     private NativeCaptionChrome? _captionChrome;
     private readonly Panel _loadingOverlay = new() { Dock = DockStyle.Fill, BackColor = Color.FromArgb(18, 20, 24), Visible = true };
-    private readonly LoadingSpinner _spinner = new() { Size = new Size(56, 56) };
+    private readonly LoadingSpinner _spinner = new();
     private readonly Label _loadingText = new()
     {
         AutoSize = false, TextAlign = ContentAlignment.MiddleCenter,
-        Font = new Font("Segoe UI", 11f), ForeColor = Color.FromArgb(0x9E, 0x9E, 0x9E),
+        Font = UiScale.CreateUiFont(10.5f), ForeColor = Color.FromArgb(0x9E, 0x9E, 0x9E),
     };
     private bool _quitting;
     private bool _syncing;
     private bool _startupAuthNoticeShown;
-    private int _aboutRequestId;
 
     public IDshConnection Connection => _conn;
 
@@ -47,9 +46,13 @@ public sealed class ConnectionWindow : Form
         ForeColor = initialPalette.Text;
         _web.DefaultBackgroundColor = initialPalette.WindowBack;
         var wa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1600, 1000);
-        Width = Math.Max(1100, (int)(wa.Width * 0.88));
-        Height = Math.Max(760, (int)(wa.Height * 0.88));
-        MinimumSize = new Size(980, 680);
+        var initDpi = UiScale.GetDpiForPoint(new Point(wa.Left + wa.Width / 2, wa.Top + wa.Height / 2));
+        _spinner.Size = UiScale.Size(44, 44, initDpi);
+        var minW = Math.Min(wa.Width - UiScale.Px(32, initDpi), UiScale.Px(840, initDpi));
+        var minH = Math.Min(wa.Height - UiScale.Px(32, initDpi), UiScale.Px(580, initDpi));
+        MinimumSize = new Size(Math.Max(600, minW), Math.Max(440, minH));
+        Width = Math.Clamp((int)(wa.Width * 0.88), MinimumSize.Width, wa.Width);
+        Height = Math.Clamp((int)(wa.Height * 0.88), MinimumSize.Height, wa.Height);
         StartPosition = FormStartPosition.CenterScreen;
         _main.RestoreWindowStateFor(this, ConnectionManager.IdOf(_conn));
         Icon = MainForm.LoadAppIconShared();
@@ -71,14 +74,14 @@ public sealed class ConnectionWindow : Form
         };
         Controls.Add(_loadingOverlay);
         _captionChrome = NativeCaptionChrome.Attach(this, Icon);
-        _captionChrome.AddButton("设置", _main.ShowSettingsFromChild);
-        _captionChrome.AddButton("Manager", () => _ = _main.ShowManagerFromChildAsync());
+        _captionChrome.AddButton("设置", () => _main.ShowSettingsFromChild(this));
+        _captionChrome.AddButton("Manager", () => _ = _main.ShowManagerFromChildAsync(this));
         _captionChrome.AddMenuButton("工具",
-            new CaptionMenuItem("日志", _main.ShowLogsFromChild),
-            new CaptionMenuItem("插件管理", _main.ShowPluginsFromChild),
-            new CaptionMenuItem("SSH Remote", _main.ShowConnectionPicker),
+            new CaptionMenuItem("日志", OpenRemoteLogs),
+            new CaptionMenuItem("插件管理", () => _main.ShowPluginsFromChild(_conn, this)),
+            new CaptionMenuItem("SSH Remote", OpenPicker),
             new CaptionMenuItem("重启 dsh", () => _ = RestartAsync()));
-        _captionChrome.AddButton("关于", _main.ShowAboutFromChild);
+        _captionChrome.AddButton("关于", () => _main.ShowAboutFromChild(_conn, this));
 
         FormClosing += (_, _) =>
         {
@@ -109,106 +112,6 @@ public sealed class ConnectionWindow : Form
         }
     }
 
-    private async Task ShowAboutAsync(bool checkUpdates = false)
-    {
-        var requestId = Interlocked.Increment(ref _aboutRequestId);
-        _main.ShowAboutFromChild();
-
-        string? dshVersion = null;
-        LauncherUpdater.UpdateCheckResult? launcherUpdate = null;
-        DshUpdater.UpdateCheckResult? dshUpdate = null;
-        if (checkUpdates)
-        {
-            // 远程 dsh 的当前版本由 SSH 探测，最新版本仍从 npm registry 获取。
-            var launcherTask = LauncherUpdater.CheckForUpdateAsync();
-            var remoteVersionTask = Task.Run(async () => await _conn.GetInstalledVersionAsync());
-            var latestDshTask = DshUpdater.GetLatestVersionAsync();
-            try { launcherUpdate = await launcherTask; }
-            catch (Exception ex) { Diag.Log("检查 DshLauncher 更新失败: " + ex.Message); }
-            try { dshVersion = await remoteVersionTask; }
-            catch (Exception ex) { Diag.Log($"读取 {_conn.DisplayName} 的 dsh 版本失败: {ex.Message}"); }
-            string? latestDsh = null;
-            try { latestDsh = await latestDshTask; } catch (Exception ex) { Diag.Log("检查远程 dsh 更新失败: " + ex.Message); }
-            dshUpdate = DshUpdater.CreateCheckResult(dshVersion, latestDsh);
-        }
-        else
-        {
-            try
-            {
-                dshVersion = await Task.Run(async () => await _conn.GetInstalledVersionAsync());
-            }
-            catch (Exception ex)
-            {
-                Diag.Log($"读取 {_conn.DisplayName} 的 dsh 版本失败: {ex.Message}");
-            }
-        }
-
-        if (IsDisposed || _quitting || requestId != Volatile.Read(ref _aboutRequestId)) return;
-        _main.ShowAboutFromChild();
-    }
-
-
-    private async Task UpdateDshFromAboutAsync()
-    {
-        string? installed = null;
-        string? latest = null;
-        try
-        {
-            installed = await Task.Run(async () => await _conn.GetInstalledVersionAsync());
-            latest = await DshUpdater.GetLatestVersionAsync();
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(this, ex.Message, "dsh 更新检查失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            return;
-        }
-
-        var check = DshUpdater.CreateCheckResult(installed, latest);
-        if (check.Error != null)
-        {
-            MessageBox.Show(this, check.Error, "dsh 更新检查失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return;
-        }
-        if (!check.IsUpdateAvailable)
-        {
-            MessageBox.Show(this, $"dsh 已是最新版本（{check.InstalledVersion}）", "dsh 更新",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
-
-        var confirm = MessageBox.Show(this,
-            $"当前 dsh {check.InstalledVersion}，最新 {check.LatestVersion}。是否现在更新？",
-            "dsh 更新", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-        if (confirm != DialogResult.Yes) return;
-
-        ShowLoading("正在更新远端 dsh…");
-        _conn.AppendLog(">>> npm install -g @deepseek-ai/dsh@latest");
-        try
-        {
-            var code = await _conn.UpdateDshAsync(line => _conn.AppendLog(line));
-            if (code != 0)
-            {
-                HideLoading();
-                MessageBox.Show(this, $"更新失败（exit {code}），详见日志。", "dsh 更新失败",
-                    MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return;
-            }
-
-            _conn.AppendLog("dsh 更新成功，正在重启远端 dsh…");
-            await _conn.RestartAsync();
-            HideLoading();
-            MessageBox.Show(this, "dsh 更新成功，远端实例已重启。", "更新完成",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
-            _ = ShowAboutAsync(checkUpdates: true);
-        }
-        catch (Exception ex)
-        {
-            HideLoading();
-            MessageBox.Show(this, MainForm.FormatConnectionFailure(_conn, ex), "dsh 更新失败",
-                MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
-    }
-
     private async Task EnsureWebView2Async()
     {
         var userData = Path.Combine(
@@ -232,7 +135,6 @@ public sealed class ConnectionWindow : Form
         await cwv.AddScriptToExecuteOnDocumentCreatedAsync(WebShell.BrowserInteractionConfigScript(_main.HandleAgentQuestions));
         await cwv.AddScriptToExecuteOnDocumentCreatedAsync(WebShell.FilePickerInterceptorScript);
         await cwv.AddScriptToExecuteOnDocumentCreatedAsync(WebShell.FilePickerConfigScript(_main.InterceptNativeFilePicker));
-        await WebModalRouter.Install(_web);
         WebView2PermissionPolicy.Attach(cwv);
         cwv.WebMessageReceived += (_, e) =>
         {
@@ -250,96 +152,17 @@ public sealed class ConnectionWindow : Form
                     notice.RequireInteraction);
                 return;
             }
-            if (WebModalRouter.TryHandle(raw, (action, payload) =>
-            {
-                // SSH 窗口共享本机 Launcher 的设置；不允许在远端 WebView 中产生一份空白或脱节的设置副本。
-                if (action == "settings.save") { _main.ShowSettingsFromChild(); return; }
-                if (action == "ssh.form")
-                {
-                    if (_main != null)
-                    {
-                        var name = payload.TryGetProperty("name", out var n) ? n.GetString() : null;
-                        var cfg = string.IsNullOrWhiteSpace(name)
-                            ? new SshConnectionConfig()
-                            : _main.FindSshConnection(name) ?? new SshConnectionConfig();
-                        WebModalRouter.Open(_web, "ssh-edit", new { page = "ssh-edit", mode = string.IsNullOrWhiteSpace(name) ? "add" : "edit", originalName = name ?? "", config = cfg });
-                    }
-                    return;
-                }
-                if (action == "ssh.save")
-                {
-                    try
-                    {
-                        if (_main == null) return;
-                        var cfg = JsonSerializer.Deserialize<SshConnectionConfig>(payload.GetRawText(), new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-                        var original = payload.TryGetProperty("originalName", out var oldName) ? oldName.GetString() : null;
-                        if (cfg == null || string.IsNullOrWhiteSpace(cfg.Host) || string.IsNullOrWhiteSpace(cfg.User))
-                        {
-                            MessageBox.Show(this, "请填写主机和用户名。", "SSH 配置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                        }
-                        else
-                        {
-                            _main.SaveSshConnection(cfg, original);
-                            WebModalRouter.Open(_web, "ssh", _main.SshModalPayload());
-                        }
-                    }
-                    catch (Exception ex) { MessageBox.Show(this, ex.Message, "SSH 配置保存失败", MessageBoxButtons.OK, MessageBoxIcon.Error); }
-                    return;
-                }
-                if (action == "ssh.delete")
-                {
-                    if (_main != null && payload.TryGetProperty("name", out var n) && !string.IsNullOrWhiteSpace(n.GetString()))
-                    {
-                        _main.DeleteSshConnection(n.GetString()!);
-                        WebModalRouter.Open(_web, "ssh", _main.SshModalPayload());
-                    }
-                    return;
-                }
-                if (action == "ssh.setDefault")
-                {
-                    if (_main != null && payload.TryGetProperty("name", out var n) && !string.IsNullOrWhiteSpace(n.GetString()))
-                    {
-                        _main.SetDefaultSshConnection(n.GetString()!);
-                        WebModalRouter.Open(_web, "ssh", _main.SshModalPayload());
-                    }
-                    return;
-                }
-                if (action == "ssh.setDefaultLocal")
-                {
-                    if (_main != null)
-                    {
-                        _main.SetDefaultLocalConnection();
-                        WebModalRouter.Open(_web, "ssh", _main.SshModalPayload());
-                    }
-                    return;
-                }
-                if (action == "ssh.connect")
-                {
-                    if (_main != null && payload.TryGetProperty("name", out var n) && !string.IsNullOrWhiteSpace(n.GetString()))
-                        _main.OpenSshConnection(n.GetString()!);
-                    return;
-                }
-                if (action == "logs.open") { OpenRemoteLogs(); return; }
-                if (action == "plugins.open") { _main.ShowPluginsFromChild(); return; }
-                if (action == "manager.open") { _ = _main.ShowManagerFromChildAsync(); return; }
-                if (action == "launcher.checkUpdate") { _ = ShowAboutAsync(checkUpdates: true); return; }
-                 if (action == "dsh.update") { _ = UpdateDshFromAboutAsync(); return; }
-            })) return;
             WebShellBridge.TryHandleWindowCommand(this, raw, action =>
             {
                 switch (action)
                 {
-                    // 设置和 Manager 是 Launcher 全局功能，统一由本地主窗口展示和执行。
-                    case "settings": _main.ShowSettingsFromChild(); break;
-                    case "manager": _ = _main.ShowManagerFromChildAsync(); break;
-                    // 日志是 SSH 会话专属功能，仍在当前窗口显示对应连接的日志。
+                    case "settings": _main.ShowSettingsFromChild(this); break;
+                    case "manager": _ = _main.ShowManagerFromChildAsync(this); break;
                     case "logs": OpenRemoteLogs(); break;
-                    case "plugins": _main.ShowPluginsFromChild(); break;
-                    case "ssh":
-                        WebModalRouter.Open(_web, "ssh", _main.SshModalPayload());
-                        break;
+                    case "plugins": _main.ShowPluginsFromChild(_conn, this); break;
+                    case "ssh": OpenPicker(); break;
                     case "restart": _ = RestartAsync(); break;
-                    case "about": _ = ShowAboutAsync(); break;
+                    case "about": _main.ShowAboutFromChild(_conn, this); break;
                 }
             });
         };
@@ -518,10 +341,10 @@ public sealed class ConnectionWindow : Form
     {
         if (_startupAuthNoticeShown || _quitting) return;
         _startupAuthNoticeShown = true;
-        SafeUi(() =>
+        Action show = () =>
         {
             HideLoading();
-            if (_quitting) return;
+            if (_quitting || IsDisposed) return;
             using var dialog = new DshStartupTokenDialog();
             var result = dialog.ShowDialog(this);
             var token = dialog.Token;
@@ -557,7 +380,9 @@ public sealed class ConnectionWindow : Form
                 MessageBox.Show(this, DshStartupAuthMessages.TokenRetryFailed, DshStartupAuthMessages.Title,
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
-        });
+        };
+        if (IsHandleCreated) BeginInvoke(show);
+        else SafeUi(show);
     }
 
     private void ShowLoading(string text)
@@ -607,7 +432,7 @@ public sealed class ConnectionWindow : Form
     {
         if (_main.ShortcutMatches("restart", keyData)) { _ = RestartAsync(); return true; }
         if (_main.ShortcutMatches("logs", keyData)) { OpenRemoteLogs(); return true; }
-        if (_main.ShortcutMatches("plugins", keyData)) { _main.ShowPluginsFromChild(); return true; }
+        if (_main.ShortcutMatches("plugins", keyData)) { _main.ShowPluginsFromChild(_conn, this); return true; }
         if (_main.ShortcutMatches("connections", keyData)) { OpenPicker(); return true; }
         if (_main.ShortcutMatches("sync", keyData)) { _ = SyncFromLocalAsync(); return true; }
         if (_main.ShortcutMatches("folder", keyData)) { OpenRemoteFolder(); return true; }
@@ -638,7 +463,7 @@ public sealed class ConnectionWindow : Form
     {
         if (_main != null)
         {
-            _main.ShowConnectionPicker();
+            _main.ShowConnectionPicker(this);
         }
         else
         {
@@ -702,13 +527,7 @@ public sealed class ConnectionWindow : Form
         catch (Exception ex) { HideLoading(); MessageBox.Show(this, ex.Message, "重启失败", MessageBoxButtons.OK, MessageBoxIcon.Error); }
     }
 
-    private void OpenRemoteLogs() => _main.ShowLogsFromChild();
-
-    private string ReadHistory()
-    {
-        try { return File.Exists(_conn.LogFile) ? File.ReadAllText(_conn.LogFile) : ""; }
-        catch (Exception ex) { Diag.Log($"读取 SSH 日志失败: {ex.Message}"); return ""; }
-    }
+    private void OpenRemoteLogs() => _main.ShowLogsFromChild(_conn, this);
 
 
     private async Task AddFolderAsync(string path)

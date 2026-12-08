@@ -19,8 +19,13 @@ public sealed class LinkWindow : Form
         FormBorderStyle = FormBorderStyle.Sizable;
         ShowInTaskbar = true;
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(720, 480);
-        Size = new Size(1200, 800);
+        AutoScaleMode = AutoScaleMode.None;
+        var dpi = UiScale.GetDpiForPoint(Cursor.Position);
+        var area = Screen.FromPoint(Cursor.Position).WorkingArea;
+        var minSize = UiScale.Size(640, 440, dpi);
+        MinimumSize = new Size(Math.Min(minSize.Width, area.Width - 32), Math.Min(minSize.Height, area.Height - 32));
+        var targetSize = UiScale.Size(1000, 680, dpi);
+        Size = new Size(Math.Min(targetSize.Width, area.Width - 32), Math.Min(targetSize.Height, area.Height - 32));
         LauncherIconTheme.Attach(this);
         _web.Dock = DockStyle.Fill;
         Controls.Add(_web);

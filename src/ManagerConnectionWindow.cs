@@ -16,12 +16,12 @@ public sealed class ManagerConnectionWindow : Form
     private readonly IReadOnlyList<ManagerBrowserCookie> _cookies;
     private readonly string _displayName;
     private readonly Panel _loadingOverlay = new() { Dock = DockStyle.Fill, BackColor = Color.FromArgb(18, 20, 24), Visible = true };
-    private readonly LoadingSpinner _spinner = new() { Size = new Size(56, 56) };
+    private readonly LoadingSpinner _spinner = new();
     private readonly Label _loadingText = new()
     {
         AutoSize = false,
         TextAlign = ContentAlignment.MiddleCenter,
-        Font = new Font("Segoe UI", 11f),
+        Font = UiScale.CreateUiFont(10.5f),
         ForeColor = Color.FromArgb(0x9E, 0x9E, 0x9E),
     };
     private bool _quitting;
@@ -30,6 +30,8 @@ public sealed class ManagerConnectionWindow : Form
     private string WindowStateKey => "manager:" + TargetKey;
 
     public string TargetKey => _target.AbsoluteUri;
+    public string DisplayName => _displayName;
+    public string LogFile { get; }
 
     public ManagerConnectionWindow(
         MainForm main,
@@ -41,6 +43,9 @@ public sealed class ManagerConnectionWindow : Form
         _target = target;
         _displayName = displayName;
         _cookies = cookies;
+        LogFile = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "DshLauncher", "logs", $"manager-{Sanitize(displayName)}.log");
 
         Text = "Manager · " + displayName;
         FormBorderStyle = FormBorderStyle.Sizable;
@@ -56,9 +61,13 @@ public sealed class ManagerConnectionWindow : Form
         _web.DefaultBackgroundColor = palette.WindowBack;
 
         var wa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1600, 1000);
-        Width = Math.Max(1100, (int)(wa.Width * 0.88));
-        Height = Math.Max(760, (int)(wa.Height * 0.88));
-        MinimumSize = new Size(980, 680);
+        var initDpi = UiScale.GetDpiForPoint(new Point(wa.Left + wa.Width / 2, wa.Top + wa.Height / 2));
+        _spinner.Size = UiScale.Size(44, 44, initDpi);
+        var minW = Math.Min(wa.Width - UiScale.Px(32, initDpi), UiScale.Px(840, initDpi));
+        var minH = Math.Min(wa.Height - UiScale.Px(32, initDpi), UiScale.Px(580, initDpi));
+        MinimumSize = new Size(Math.Max(600, minW), Math.Max(440, minH));
+        Width = Math.Clamp((int)(wa.Width * 0.88), MinimumSize.Width, wa.Width);
+        Height = Math.Clamp((int)(wa.Height * 0.88), MinimumSize.Height, wa.Height);
         StartPosition = FormStartPosition.CenterScreen;
         _main.RestoreWindowStateFor(this, WindowStateKey);
         Icon = MainForm.LoadAppIconShared();
@@ -79,13 +88,14 @@ public sealed class ManagerConnectionWindow : Form
         };
         Controls.Add(_loadingOverlay);
         _captionChrome = NativeCaptionChrome.Attach(this, Icon);
-        _captionChrome.AddButton("设置", _main.ShowSettingsFromChild);
-        _captionChrome.AddButton("Manager", () => _ = _main.ShowManagerFromChildAsync());
+        _captionChrome.AddButton("设置", () => _main.ShowSettingsFromChild(this));
+        _captionChrome.AddButton("Manager", () => _ = _main.ShowManagerFromChildAsync(this));
         _captionChrome.AddMenuButton("工具",
-            new CaptionMenuItem("日志", _main.ShowLogsFromChild),
-            new CaptionMenuItem("插件管理", _main.ShowPluginsFromChild),
+            new CaptionMenuItem("日志", () => _main.ShowLogsFromChild(null, this, "manager:" + TargetKey)),
+            new CaptionMenuItem("插件管理", () => _main.ShowPluginsFromChild(null, this)),
             new CaptionMenuItem("重启 dsh", () => MessageBox.Show(this, "请在 dsh-manager 面板中执行远程实例重启。", "Manager 远程实例", MessageBoxButtons.OK, MessageBoxIcon.Information)));
-        _captionChrome.AddButton("关于", _main.ShowAboutFromChild);
+        _captionChrome.AddButton("关于", () => _main.ShowAboutFromChild(null, this));
+        AppendLog($"打开 Manager 远程实例: {_displayName} ({_target.GetLeftPart(UriPartial.Path)})");
 
         FormClosing += (_, _) => { _main.SaveWindowStateFor(this, WindowStateKey); _quitting = true; };
         FormClosed += (_, _) => _main.OnChildWindowClosed();
@@ -154,11 +164,11 @@ public sealed class ManagerConnectionWindow : Form
             {
                 switch (action)
                 {
-                    case "manager": _ = _main.ShowManagerFromChildAsync(); break;
-                    case "about": _main.ShowAboutFromChild(); break;
-                    case "logs": _main.ShowLogsFromChild(); break;
-                    case "plugins": _main.ShowPluginsFromChild(); break;
-                    case "settings": _main.ShowManagerFromChildAsync(); break;
+                    case "manager": _ = _main.ShowManagerFromChildAsync(this); break;
+                    case "about": _main.ShowAboutFromChild(null, this); break;
+                    case "logs": _main.ShowLogsFromChild(null, this, "manager:" + TargetKey); break;
+                    case "plugins": _main.ShowPluginsFromChild(null, this); break;
+                    case "settings": _main.ShowSettingsFromChild(this); break;
                     case "restart":
                         MessageBox.Show(this, "请在 dsh-manager 面板中执行远程实例重启。", "Manager 远程实例", MessageBoxButtons.OK, MessageBoxIcon.Information);
                         break;
@@ -183,6 +193,7 @@ public sealed class ManagerConnectionWindow : Form
         };
         cwv.NavigationCompleted += (_, e) =>
         {
+            AppendLog($"页面加载: 成功={e.IsSuccess} HTTP={e.HttpStatusCode} 错误={e.WebErrorStatus}");
             if (e.IsSuccess) HideLoading();
             else HideLoading();
         };
@@ -207,7 +218,27 @@ public sealed class ManagerConnectionWindow : Form
                 if (_main.ShortcutMatches("manager", shortcut))
                 {
                     key.Handled = true;
-                    _ = _main.ShowManagerFromChildAsync();
+                    _ = _main.ShowManagerFromChildAsync(this);
+                }
+                else if (_main.ShortcutMatches("logs", shortcut))
+                {
+                    key.Handled = true;
+                    _main.ShowLogsFromChild(null, this, "manager:" + TargetKey);
+                }
+                else if (_main.ShortcutMatches("settings", shortcut))
+                {
+                    key.Handled = true;
+                    _main.ShowSettingsFromChild(this);
+                }
+                else if (_main.ShortcutMatches("plugins", shortcut))
+                {
+                    key.Handled = true;
+                    _main.ShowPluginsFromChild(null, this);
+                }
+                else if (_main.ShortcutMatches("connections", shortcut))
+                {
+                    key.Handled = true;
+                    _main.ShowConnectionPicker(this);
                 }
             };
         }
@@ -267,6 +298,18 @@ public sealed class ManagerConnectionWindow : Form
     {
         if (!_quitting) _quitting = true;
         base.OnFormClosing(e);
+    }
+
+    private void AppendLog(string line)
+    {
+        var full = $"[{DateTime.Now:HH:mm:ss.fff}] {line}";
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(LogFile)!);
+            File.AppendAllText(LogFile, full + Environment.NewLine);
+        }
+        catch { }
+        _main.NotifyManagerLogLine(TargetKey, full);
     }
 
     private void SafeUi(Action action)

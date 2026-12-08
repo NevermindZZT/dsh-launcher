@@ -82,6 +82,7 @@ internal static class WebModalRouter
   var t=function(c,e){return zh?c:e};
   var send=function(a,p){try{chrome.webview.postMessage(JSON.stringify({type:'modal',action:a,payload:p||{}}));}catch(_){}};
   var esc=function(x){return String(x??'').replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});};
+  var ver=function(v){v=String(v??'').trim();return v?(/^v/i.test(v)?v:'v'+v):'';};
 
   var ICONS={
     logs:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
@@ -398,7 +399,7 @@ internal static class WebModalRouter
       }else{
         var onlineCount=agents.filter(function(a){return a.online;}).length;
         var runCount=instances.filter(function(i){return String(i.state||'').toLowerCase()==='running';}).length;
-        headerSub='<span class="pill success"><span class="dot success"></span>'+esc(mm.username||'')+'</span>'+(mm.managerVersion?'<span class="mono-path">v'+esc(mm.managerVersion)+'</span>':'');
+        headerSub='<span class="pill success"><span class="dot success"></span>'+esc(mm.username||'')+'</span>'+(mm.managerVersion?'<span class="mono-path">'+esc(ver(mm.managerVersion))+'</span>':'');
         headerRight='<div class="head-controls"><button type="button" class="btn-icon" id="manager-refresh">'+ICONS.refresh+'<span>'+t('刷新','Refresh')+'</span></button><button type="button" id="manager-logout">'+t('退出登录','Sign out')+'</button></div>';
         body='<div class="form-stack">'+noteHtml+errHtml+
           '<div class="stats-grid">'+
@@ -451,11 +452,11 @@ internal static class WebModalRouter
       headerSub='<span class="pill accent">'+esc(m.sourceLabel||t('本地 DSH','Local DSH'))+'</span>';
       body='<div class="form-stack">'+
         '<div class="glass-card hero-card">'+
-          '<div class="hero-left"><div class="brand-emblem">'+ICONS.brand+'</div><div><div class="hero-title">DshLauncher <span class="pill accent">v'+esc(m.version||'')+'</span></div><p class="muted-text">'+t('DeepSeek Harness 桌面启动器与多连接管理宿主','Desktop launcher & multi-connection host')+'</p></div></div>'+
+          '<div class="hero-left"><div class="brand-emblem">'+ICONS.brand+'</div><div><div class="hero-title">DshLauncher <span class="pill accent">'+esc(ver(m.version))+'</span></div><p class="muted-text">'+t('DeepSeek Harness 桌面启动器与多连接管理宿主','Desktop launcher & multi-connection host')+'</p></div></div>'+
           (m.projectUrl?'<a class="btn-link" href="'+esc(m.projectUrl)+'">GitHub ↗</a>':'')+
         '</div>'+
         '<div class="glass-card section-card">'+
-          '<div class="kv-row"><span>'+t('启动器版本','Launcher version')+'</span><code class="chip-code">v'+esc(m.version||'')+'</code></div>'+
+          '<div class="kv-row"><span>'+t('启动器版本','Launcher version')+'</span><code class="chip-code">'+esc(ver(m.version))+'</code></div>'+
           '<div class="kv-row"><span>'+t('dsh 实例版本','dsh version')+' ('+esc(m.sourceLabel||t('本地','Local'))+')</span><code class="chip-code">'+esc(dshText)+'</code></div>'+
         '</div>'+
         '<div class="glass-card section-card">'+

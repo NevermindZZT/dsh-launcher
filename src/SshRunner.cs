@@ -112,7 +112,7 @@ public sealed class SshRunner
     public string Exec(string command, int timeoutSeconds = 180, Action<string>? onError = null)
     {
         var args = BaseArgs();
-        args.Add("bash -lc \"export PATH=\\\"$HOME/.npm-global/bin:$PATH\\\"; source ~/.profile 2>/dev/null; source ~/.bashrc 2>/dev/null; " + command.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"");
+        args.Add(BuildRemoteCommand(command));
         var psi = new ProcessStartInfo
         {
             FileName = SshExecutable,
@@ -142,7 +142,7 @@ public sealed class SshRunner
     public async Task<int> ExecAsync(string command, Action<string>? onOutput = null, Action<string>? onError = null, CancellationToken ct = default)
     {
         var args = BaseArgs();
-        args.Add("bash -lc \"export PATH=\\\"$HOME/.npm-global/bin:$PATH\\\"; source ~/.profile 2>/dev/null; source ~/.bashrc 2>/dev/null; " + command.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"");
+        args.Add(BuildRemoteCommand(command));
         var psi = new ProcessStartInfo
         {
             FileName = SshExecutable,
@@ -177,6 +177,12 @@ public sealed class SshRunner
         }, ct);
         await Task.WhenAll(outTask, errTask);
         return p.ExitCode;
+    }
+
+    internal static string BuildRemoteCommand(string command)
+    {
+        var body = $"export PATH=\"$HOME/.npm-global/bin:$PATH\"; source ~/.profile 2>/dev/null; source ~/.bashrc 2>/dev/null; {command}";
+        return "bash -lc '" + body.Replace("'", "'\\''") + "'";
     }
 
     /// <summary>测试 SSH 连接是否可用（执行 echo，返回是否成功）。</summary>

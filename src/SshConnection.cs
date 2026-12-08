@@ -152,7 +152,7 @@ public sealed class SshConnection : IDshConnection, IDisposable
 
             if (dshPids.Count > 0)
             {
-                var sockets = _runner.Exec("ss -H -ltnp 2>/dev/null || true", 20);
+                var sockets = _runner.Exec("ss -H -ltnp 2>/dev/null || ss -ltnp 2>/dev/null || true", 20);
                 foreach (var line in sockets.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
                 {
                     var pidMatch = Regex.Match(line, @"pid=(?<pid>\d+)");
@@ -181,12 +181,28 @@ public sealed class SshConnection : IDshConnection, IDisposable
         return 0;
     }
 
-    /// <summary>远端找一个空闲端口（node 实现，dsh 依赖 node）。</summary>
+    /// <summary>远端找一个空闲端口（优先使用已探测 node，回退 python3/python）。</summary>
     private int FindRemoteFreePort()
     {
-        var r = _runner.Exec("node -e \"const s=require('net').createServer();s.listen(0,()=>{console.log(s.address().port);s.close()})\" 2>/dev/null || echo 0", 30).Trim();
-        var port = r.Trim().Split('\n')[0].Trim();
-        return int.TryParse(port, out var p) && p > 0 ? p : 3080;
+        var node = RemoteDshManager.ResolveNode(_runner, _config);
+        if (!string.IsNullOrWhiteSpace(node))
+        {
+            var r = RemoteDshManager.CleanProbeLine(_runner.Exec(
+                $"{RemoteDshManager.ShellQuote(node)} -e \"const s=require('net').createServer();s.listen(0,()=>{{console.log(s.address().port);s.close()}})\" 2>/dev/null || true",
+                20));
+            if (int.TryParse(r, out var np) && np > 0) return np;
+        }
+        var py = RemoteDshManager.CleanProbeLine(_runner.Exec(
+            "(command -v python3 || command -v python) 2>/dev/null | head -n 1",
+            15));
+        if (!string.IsNullOrWhiteSpace(py))
+        {
+            var r = RemoteDshManager.CleanProbeLine(_runner.Exec(
+                $"{RemoteDshManager.ShellQuote(py)} -c \"import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); print(s.getsockname()[1]); s.close()\" 2>/dev/null || true",
+                20));
+            if (int.TryParse(r, out var pp) && pp > 0) return pp;
+        }
+        return 3080;
     }
     private static async Task<int> ProbeLocalStatusAsync(int port, CancellationToken ct = default)
     {
@@ -309,7 +325,7 @@ public sealed class SshConnection : IDshConnection, IDisposable
             if (!DshStartupUrl.HasToken(remoteStartupUrl) && method != "ready")
             {
                 remoteStartupUrl = await Task.Run(() => RemoteDshManager.WaitForStartupUrl(
-                    _runner, remotePort, Log, TimeSpan.FromSeconds(60), ct), ct);
+                    _runner, remotePort, Log, TimeSpan.FromSeconds(60), ct, method), ct);
             }
 
             if (!DshStartupUrl.HasToken(remoteStartupUrl))
@@ -648,7 +664,10 @@ public sealed class SshConnection : IDshConnection, IDisposable
 
     public Task<int> RunPluginAsync(string[] args, Action<string>? onOutput = null, CancellationToken ct = default)
     {
-        var cmd = "dsh plugin --profile web " + string.Join(" ", args.Select(a => $"\"{a.Replace("\"", "\\\"")}\""));
+        string prefix;
+        try { prefix = RemoteDshManager.ResolveLaunchSpec(_runner, _config).ExecPrefix; }
+        catch { prefix = "dsh"; }
+        var cmd = prefix + " plugin --profile web " + string.Join(" ", args.Select(a => RemoteDshManager.ShellQuote(a)));
         Log(">>> " + cmd);
         return _runner.ExecAsync(cmd, onOutput, line => onOutput?.Invoke("[err] " + line), ct);
     }
@@ -657,41 +676,27 @@ public sealed class SshConnection : IDshConnection, IDisposable
     {
         try
         {
-            // 方式一：npm 全局定位 dsh 绝对路径（不依赖 dsh 在 PATH）
-            var node = _runner.Exec("command -v node || which node || echo", 30).Trim();
-            var npmRoot = _runner.Exec("npm root -g 2>/dev/null || echo", 30).Trim();
-            if (!string.IsNullOrEmpty(node) && !string.IsNullOrEmpty(npmRoot))
+            var spec = RemoteDshManager.ResolveLaunchSpec(_runner, _config, Log);
+            var r = RemoteDshManager.CleanProbeLine(_runner.Exec($"{spec.ExecPrefix} --version 2>/dev/null || true", 30));
+            if (!string.IsNullOrWhiteSpace(r))
             {
-                var dshBin = $"{npmRoot}/@deepseek-ai/dsh/lib/bin.js";
-                if (FileExistsRemote(dshBin))
-                {
-                    var r = _runner.Exec($"{node} {dshBin} --version", 30);
-                    var first = r.Trim().Split('\n')[0].Trim();
-                    if (!string.IsNullOrEmpty(first) && !first.StartsWith("["))
-                    {
-                        Log($"远端 dsh 版本: {first} ({dshBin})");
-                        return Task.FromResult<string?>(first);
-                    }
-                    Log($"dsh bin 存在但版本探测失败: [{r.Trim()}]");
-                }
+                Log($"远端 dsh 版本: {r} ({spec.Describe})");
+                return Task.FromResult<string?>(r);
             }
-            // 方式二：dsh 在 PATH
-            var r2 = _runner.Exec("dsh --version 2>/dev/null || echo", 30);
-            var first2 = r2.Trim().Split('\n')[0].Trim();
-            if (string.IsNullOrEmpty(first2) || first2.StartsWith("[")) return Task.FromResult<string?>(null);
-            Log($"远端 dsh 版本(PATH): {first2}");
-            return Task.FromResult<string?>(first2);
+            Log($"dsh 存在但版本探测为空 ({spec.Describe})");
+            return Task.FromResult<string?>(null);
         }
         catch (Exception ex) { Log("版本探测异常: " + ex.Message); return Task.FromResult<string?>(null); }
     }
 
-    private bool FileExistsRemote(string path)
-        => _runner.Exec($"test -f \"{path}\" && echo yes || echo no", 30).Trim() == "yes";
-
     public Task<int> UpdateDshAsync(Action<string>? onOutput = null, CancellationToken ct = default)
     {
-        Log(">>> npm install -g @deepseek-ai/dsh@latest");
-        return _runner.ExecAsync("npm install -g @deepseek-ai/dsh@latest", onOutput, line => onOutput?.Invoke("[err] " + line), ct);
+        var node = RemoteDshManager.ResolveNode(_runner, _config);
+        var nodeBinDir = !string.IsNullOrWhiteSpace(node) && node.Contains('/') ? node[..node.LastIndexOf('/')] : null;
+        var pathPrefix = !string.IsNullOrWhiteSpace(nodeBinDir) ? $"PATH={RemoteDshManager.ShellQuote(nodeBinDir)}:\"$PATH\" " : "";
+        var cmd = $"{pathPrefix}npm install -g @deepseek-ai/dsh@latest";
+        Log(">>> " + cmd);
+        return _runner.ExecAsync(cmd, onOutput, line => onOutput?.Invoke("[err] " + line), ct);
     }
 
     public async Task<string?> TestConnectionAsync(CancellationToken ct = default)

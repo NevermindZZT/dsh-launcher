@@ -6,8 +6,8 @@ namespace DshLauncher;
 
 /// <summary>
 /// 远端 dsh 生命周期管理：通过系统 ssh 在服务器上启动/停止 dsh。
-/// 分级策略：systemd --user（服务化，首选）→ nohup 后台进程（覆盖无 systemd 的 Linux/容器/macOS）。
-/// 就绪检测由 SshConnection 通过本地转发端口完成（无需远端往返探测）。
+/// 分级策略：systemd --user（服务化，首选）→ launchctl（macOS）→ nohup 后台进程（兜底）。
+/// 兼容旧系统上的自定义 Node（conda/miniforge/nvm）及包装脚本形式的 dsh 入口。
 /// </summary>
 public static class RemoteDshManager
 {
@@ -15,49 +15,163 @@ public static class RemoteDshManager
     private const string LaunchAgentPath = "~/Library/LaunchAgents/com.dshlauncher.dsh.plist";
     private const string NohupDir = "~/.dsh-launcher";
 
-    /// <summary>在远端启动 dsh（systemd 优先，nohup 降级），返回使用的方式。调用方随后等待本地转发端口就绪。</summary>
+    public sealed record RemoteLaunchSpec(string? NodePath, string DshPath, bool DshIsWrapper, string? NodeBinDir)
+    {
+        public string ExecPrefix => DshIsWrapper
+            ? ShellQuote(DshPath)
+            : $"{ShellQuote(NodePath!)} {ShellQuote(DshPath)}";
+
+        public string Describe => DshIsWrapper
+            ? DshPath
+            : $"{NodePath} {DshPath}";
+    }
+
+    internal static string ShellQuote(string value) =>
+        "'" + (value ?? string.Empty).Replace("'", "'\"'\"'") + "'";
+
+    internal static string? CleanProbeLine(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        foreach (var line in raw.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var s = line.Trim();
+            if (s.Length == 0 || s.StartsWith("[exit ", StringComparison.OrdinalIgnoreCase)) continue;
+            return s;
+        }
+        return null;
+    }
+
+    public static string? ResolveNode(SshRunner runner, SshConnectionConfig cfg)
+    {
+        if (!string.IsNullOrWhiteSpace(cfg.RemoteNode))
+            return cfg.RemoteNode.Trim();
+
+        const string probe =
+            "for p in \"$(command -v node 2>/dev/null)\" " +
+            "\"$HOME/miniforge3/envs/dsh/bin/node\" " +
+            "\"$HOME/miniconda3/envs/dsh/bin/node\" " +
+            "\"$HOME/anaconda3/envs/dsh/bin/node\" " +
+            "\"$HOME/miniforge3/bin/node\" " +
+            "\"$HOME/miniconda3/bin/node\" " +
+            "\"$HOME/.local/bin/node\" " +
+            "\"$HOME/usr/bin/node\" " +
+            "\"$HOME/bin/node\" " +
+            "/usr/local/bin/node " +
+            "\"$HOME\"/.nvm/versions/node/*/bin/node " +
+            "\"$HOME\"/miniforge3/envs/*/bin/node " +
+            "\"$HOME\"/miniconda3/envs/*/bin/node; do " +
+            "if [ -n \"$p\" ] && [ -x \"$p\" ] && [ ! -d \"$p\" ]; then printf '%s\\n' \"$p\"; break; fi; " +
+            "done";
+
+        return CleanProbeLine(runner.Exec(probe, 20));
+    }
+
+    public static RemoteLaunchSpec ResolveLaunchSpec(SshRunner runner, SshConnectionConfig cfg, Action<string>? log = null)
+    {
+        var node = ResolveNode(runner, cfg);
+        log?.Invoke($"探测 node => [{node ?? "未找到"}]");
+
+        var nodeBinDir = !string.IsNullOrWhiteSpace(node) ? Path.GetDirectoryName(node.Replace('/', '\\'))?.Replace('\\', '/') : null;
+        if (!string.IsNullOrWhiteSpace(node) && node.Contains('/'))
+        {
+            var idx = node.LastIndexOf('/');
+            nodeBinDir = idx > 0 ? node[..idx] : "/";
+        }
+
+        if (!string.IsNullOrWhiteSpace(cfg.RemoteDshBin))
+        {
+            var explicitDsh = cfg.RemoteDshBin.Trim();
+            if (!FileExists(runner, explicitDsh))
+                throw new InvalidOperationException($"指定的远端 dsh 路径不存在: {explicitDsh}");
+
+            var isWrapper = !IsJavaScriptEntry(runner, explicitDsh);
+            if (!isWrapper && string.IsNullOrWhiteSpace(node))
+                throw new InvalidOperationException("远端未检测到 Node.js，请在 SSH 连接配置中填写远端 Node 路径。");
+
+            return new RemoteLaunchSpec(node, explicitDsh, isWrapper, nodeBinDir);
+        }
+
+        // 1) 优先检查 PATH 中的 dsh（例如指向包装脚本 /home/.../usr/bin/dsh 或 npm bin/dsh 软链）
+        var dshCmd = CleanProbeLine(runner.Exec("command -v dsh 2>/dev/null || true", 20));
+        if (!string.IsNullOrWhiteSpace(dshCmd) && FileExists(runner, dshCmd))
+        {
+            var resolved = CleanProbeLine(runner.Exec($"readlink -f {ShellQuote(dshCmd)} 2>/dev/null || printf '%s' {ShellQuote(dshCmd)}", 20)) ?? dshCmd;
+            if (!IsJavaScriptEntry(runner, resolved))
+            {
+                log?.Invoke($"dsh 包装脚本/可执行文件 => [{dshCmd}]");
+                return new RemoteLaunchSpec(node, dshCmd, DshIsWrapper: true, nodeBinDir);
+            }
+            if (!string.IsNullOrWhiteSpace(node))
+            {
+                log?.Invoke($"dshBin => [{resolved}]");
+                return new RemoteLaunchSpec(node, resolved, DshIsWrapper: false, nodeBinDir);
+            }
+        }
+
+        // 2) 通过已探测的 node 所在目录探测 npm root -g 与 lib/node_modules/@deepseek-ai/dsh/lib/bin.js
+        if (!string.IsNullOrWhiteSpace(node))
+        {
+            var pathPrefix = !string.IsNullOrWhiteSpace(nodeBinDir) ? $"PATH={ShellQuote(nodeBinDir)}:\"$PATH\" " : "";
+            var npmRoot = CleanProbeLine(runner.Exec($"{pathPrefix}npm root -g 2>/dev/null || true", 20));
+            log?.Invoke($"探测 npmRoot => [{npmRoot ?? ""}]");
+            if (!string.IsNullOrWhiteSpace(npmRoot))
+            {
+                var binJs = $"{npmRoot.TrimEnd('/')}/@deepseek-ai/dsh/lib/bin.js";
+                if (FileExists(runner, binJs))
+                {
+                    log?.Invoke($"dshBin => [{binJs}]");
+                    return new RemoteLaunchSpec(node, binJs, DshIsWrapper: false, nodeBinDir);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(nodeBinDir))
+            {
+                var envDir = nodeBinDir.EndsWith("/bin", StringComparison.Ordinal) ? nodeBinDir[..^4] : nodeBinDir;
+                var candidate = $"{envDir}/lib/node_modules/@deepseek-ai/dsh/lib/bin.js";
+                if (FileExists(runner, candidate))
+                {
+                    log?.Invoke($"dshBin => [{candidate}]");
+                    return new RemoteLaunchSpec(node, candidate, DshIsWrapper: false, nodeBinDir);
+                }
+            }
+        }
+
+        throw new InvalidOperationException("远端未检测到 dsh（需安装 Node.js 并执行 npm install -g @deepseek-ai/dsh，或在连接配置中填写远端 Node/dsh 路径）");
+    }
+
+    private static bool IsJavaScriptEntry(SshRunner runner, string path)
+    {
+        if (path.EndsWith(".js", StringComparison.OrdinalIgnoreCase) ||
+            path.EndsWith(".mjs", StringComparison.OrdinalIgnoreCase) ||
+            path.EndsWith(".cjs", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var head = CleanProbeLine(runner.Exec($"head -n 1 {ShellQuote(path)} 2>/dev/null || true", 15)) ?? "";
+        return head.StartsWith("#!", StringComparison.Ordinal) &&
+               head.Contains("node", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>在远端启动 dsh（systemd 优先，launchctl / nohup 降级），返回使用的方式。调用方随后等待本地转发端口就绪。</summary>
     public static string StartRemote(SshRunner runner, SshConnectionConfig cfg, int remotePort, Action<string> log)
     {
-        // 0) 远端 dsh 是否已在运行（防多实例并发启动：隧道探测慢时误判未运行会重复启动 → 端口/配置冲突）
         if (IsRemoteReady(runner, remotePort))
         {
             log($"远端 dsh 已在运行 (端口 {remotePort})，直接复用");
             return "ready";
         }
 
-        // 探测 node / dsh 路径
-        var node = !string.IsNullOrEmpty(cfg.RemoteNode) ? cfg.RemoteNode : runner.Exec("command -v node || which node").Trim();
-        log($"探测 node => [{node}]");
-        var dshBin = cfg.RemoteDshBin;
-        if (string.IsNullOrEmpty(dshBin))
-        {
-            var npmRoot = runner.Exec("npm root -g 2>/dev/null || echo").Trim();
-            log($"探测 npmRoot => [{npmRoot}]");
-            dshBin = $"{npmRoot}/@deepseek-ai/dsh/lib/bin.js";
-            if (!FileExists(runner, dshBin))
-            {
-                var link = runner.Exec("readlink -f $(command -v dsh) 2>/dev/null || echo").Trim();
-                if (!string.IsNullOrEmpty(link) && !link.Contains("[")) dshBin = link;
-            }
-        }
-        log($"dshBin => [{dshBin}], 存在 => {FileExists(runner, dshBin)}");
-        if (string.IsNullOrEmpty(node) || !FileExists(runner, dshBin))
-        {
-            throw new InvalidOperationException("远端未检测到 dsh（需安装 Node.js 并执行 npm install -g @deepseek-ai/dsh）");
-        }
-        log($"远端 dsh 路径: {node} {dshBin}");
+        var spec = ResolveLaunchSpec(runner, cfg, log);
+        log($"远端 dsh 启动命令: {spec.Describe}");
         ResetStartupLog(runner);
 
-        // 分级：systemd（Linux）→ launchctl（macOS）→ nohup（兜底）
-        if (TrySystemd(runner, cfg, remotePort, node, dshBin, log)) return "systemd";
-        if (TryLaunchctl(runner, cfg, remotePort, node, dshBin, log)) return "launchctl";
-        // nohup 前再确认（systemd/launchctl 可能刚启动成功但探测未及，避免多实例）
+        if (TrySystemd(runner, spec, remotePort, log)) return "systemd";
+        if (TryLaunchctl(runner, spec, remotePort, log)) return "launchctl";
         if (IsRemoteReady(runner, remotePort))
         {
             log("远端 dsh 已就绪，跳过 nohup");
             return "ready";
         }
-        StartNohup(runner, cfg, remotePort, node, dshBin, log);
+        StartNohup(runner, spec, remotePort, log);
         return "nohup";
     }
 
@@ -102,9 +216,11 @@ public static class RemoteDshManager
         int remotePort,
         Action<string> log,
         TimeSpan? timeout = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? launchMethod = null)
     {
         var deadline = DateTime.UtcNow + (timeout ?? TimeSpan.FromSeconds(60));
+        var start = DateTime.UtcNow;
         while (DateTime.UtcNow < deadline)
         {
             ct.ThrowIfCancellationRequested();
@@ -116,10 +232,38 @@ public static class RemoteDshManager
                     : "远端 dsh 启动日志没有 token，将尝试复用现有 WebView 会话");
                 return parsed;
             }
+
+            if (launchMethod == "nohup" && (DateTime.UtcNow - start) >= TimeSpan.FromSeconds(4))
+            {
+                var alive = CleanProbeLine(runner.Exec($"pid=$(cat {NohupDir}/dsh.pid 2>/dev/null); [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null && echo alive || echo dead", 10));
+                if (alive == "dead")
+                {
+                    var tail = ReadRedactedRemoteLogTail(runner, 15);
+                    if (!string.IsNullOrWhiteSpace(tail))
+                        log("远端 nohup 进程已提前退出，日志输出：\n" + tail);
+                    return null;
+                }
+            }
+
             Thread.Sleep(1000);
         }
-        log("等待远端 startup URL 超时；不会再次启动同一 DSH 实例");
+
+        var timeoutTail = ReadRedactedRemoteLogTail(runner, 15);
+        if (!string.IsNullOrWhiteSpace(timeoutTail))
+            log("等待远端 startup URL 超时，远端日志尾部：\n" + timeoutTail);
+        else
+            log("等待远端 startup URL 超时；不会再次启动同一 DSH 实例");
         return null;
+    }
+
+    private static string ReadRedactedRemoteLogTail(SshRunner runner, int lines)
+    {
+        try
+        {
+            var raw = runner.Exec($"tail -n {lines} ~/.dsh-launcher/dsh-web.log 2>/dev/null | sed 's/token=[^ &)]*/token=[redacted]/g' || true", 15).Trim();
+            return raw.StartsWith("[exit ", StringComparison.OrdinalIgnoreCase) ? "" : raw;
+        }
+        catch { return ""; }
     }
 
     private static string? ParseStartupUrl(string raw, int remotePort)
@@ -137,9 +281,6 @@ public static class RemoteDshManager
 
     private static void ResetStartupLog(SshRunner runner)
     {
-        // Startup URLs contain a process-local bearer token. Keep one private
-        // previous log for diagnostics, but never mistake an old token for the
-        // URL of a newly launched DSH process.
         var result = runner.Exec(
             "umask 077; mkdir -p ~/.dsh-launcher && mv -f ~/.dsh-launcher/dsh-web.log ~/.dsh-launcher/dsh-web.log.1 2>/dev/null; : > ~/.dsh-launcher/dsh-web.log && chmod 600 ~/.dsh-launcher/dsh-web.log && echo startup-log-ready",
             20);
@@ -149,15 +290,18 @@ public static class RemoteDshManager
     }
 
     /// <summary>尝试 launchctl（macOS）启动；非 Darwin 或失败返回 false。</summary>
-    private static bool TryLaunchctl(SshRunner runner, SshConnectionConfig cfg, int remotePort, string node, string dshBin, Action<string> log)
+    private static bool TryLaunchctl(SshRunner runner, RemoteLaunchSpec spec, int remotePort, Action<string> log)
     {
-        var uname = runner.Exec("uname -s 2>/dev/null || echo unknown").Trim();
+        var uname = CleanProbeLine(runner.Exec("uname -s 2>/dev/null || echo unknown")) ?? "unknown";
         if (uname != "Darwin") return false;
         try
         {
-            var home = runner.Exec("echo $HOME").Trim();
+            var home = CleanProbeLine(runner.Exec("echo $HOME"));
             if (string.IsNullOrEmpty(home)) return false;
             var plistPath = $"{home}/Library/LaunchAgents/com.dshlauncher.dsh.plist";
+            var argItems = spec.DshIsWrapper
+                ? $"        <string>{spec.DshPath}</string>"
+                : $"        <string>{spec.NodePath}</string>\n        <string>{spec.DshPath}</string>";
             var plist = $@"<?xml version=""1.0"" encoding=""UTF-8""?>
 <!DOCTYPE plist PUBLIC ""-//Apple//DTD PLIST 1.0//EN"" ""http://www.apple.com/DTDs/PropertyList-1.0.dtd"">
 <plist version=""1.0"">
@@ -165,8 +309,7 @@ public static class RemoteDshManager
     <key>Label</key><string>com.dshlauncher.dsh</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{node}</string>
-        <string>{dshBin}</string>
+{argItems}
         <string>web</string>
         <string>--host</string><string>127.0.0.1</string>
         <string>--port</string><string>{remotePort}</string>
@@ -195,28 +338,49 @@ public static class RemoteDshManager
         return false;
     }
 
-    private static bool TrySystemd(SshRunner runner, SshConnectionConfig cfg, int remotePort, string node, string dshBin, Action<string> log)
+    private static bool TrySystemd(SshRunner runner, RemoteLaunchSpec spec, int remotePort, Action<string> log)
     {
         var systemdOk = runner.Exec("systemctl --user show-environment >/dev/null 2>&1 && echo ok || echo no").Trim() == "ok";
         if (!systemdOk) return false;
         try
         {
+            var home = CleanProbeLine(runner.Exec("printf '%s' \"$HOME\"", 15));
+            if (string.IsNullOrWhiteSpace(home)) return false;
+
+            var cleanHome = home.TrimEnd('/');
+            var launcherScript = $"{cleanHome}/.dsh-launcher/run-dsh.sh";
+            var logFile = $"{cleanHome}/.dsh-launcher/dsh-web.log";
+            var pathExport = !string.IsNullOrWhiteSpace(spec.NodeBinDir)
+                ? $"export PATH={ShellQuote(spec.NodeBinDir)}:\"$PATH\"\n"
+                : "";
+            // 通过包装脚本重定向日志：兼容 Ubuntu 18.04 (systemd 237) 等不支持 StandardOutput=append: 的旧版 systemd
+            var scriptContent =
+                "#!/bin/sh\n" +
+                "umask 077\n" +
+                pathExport +
+                $"exec {spec.ExecPrefix} web --host 127.0.0.1 --port {remotePort} --no-open >> {ShellQuote(logFile)} 2>&1\n";
+            var envLine = !string.IsNullOrWhiteSpace(spec.NodeBinDir)
+                ? $"Environment=\"PATH={spec.NodeBinDir}:/usr/local/bin:/usr/bin:/bin\"\n"
+                : "";
             var service = $@"[Unit]
 Description=DshLauncher - DeepSeek Harness (dsh)
 After=network.target
 
 [Service]
 Type=simple
-ExecStart={node} {dshBin} web --host 127.0.0.1 --port {remotePort} --no-open
+{envLine}ExecStart=""{launcherScript}""
 Restart=on-failure
 RestartSec=3
-StandardOutput=append:%h/.dsh-launcher/dsh-web.log
-StandardError=append:%h/.dsh-launcher/dsh-web.log
 
 [Install]
 WantedBy=default.target";
+            var scriptB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(scriptContent));
             var b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(service));
-            var setup = $"mkdir -p ~/.config/systemd/user ~/.dsh-launcher && echo {b64} | base64 -d > ~/.config/systemd/user/{ServiceUnit} && systemctl --user daemon-reload && systemctl --user enable --now {ServiceUnit} 2>&1 && systemctl --user restart {ServiceUnit} 2>&1 && echo systemd-ok";
+            var setup =
+                $"mkdir -p ~/.config/systemd/user ~/.dsh-launcher && " +
+                $"echo {scriptB64} | base64 -d > {ShellQuote(launcherScript)} && chmod 700 {ShellQuote(launcherScript)} && " +
+                $"echo {b64} | base64 -d > ~/.config/systemd/user/{ServiceUnit} && " +
+                $"systemctl --user daemon-reload && (systemctl --user enable {ServiceUnit} >/dev/null 2>&1 || true) && systemctl --user restart {ServiceUnit} 2>&1 && echo systemd-ok";
             var result = runner.Exec(setup);
             if (result.Contains("systemd-ok"))
             {
@@ -232,9 +396,10 @@ WantedBy=default.target";
         return false;
     }
 
-    private static void StartNohup(SshRunner runner, SshConnectionConfig cfg, int remotePort, string node, string dshBin, Action<string> log)
+    private static void StartNohup(SshRunner runner, RemoteLaunchSpec spec, int remotePort, Action<string> log)
     {
-        var cmd = $"mkdir -p {NohupDir} && nohup {node} {dshBin} web --host 127.0.0.1 --port {remotePort} --no-open > {NohupDir}/dsh-web.log 2>&1 & echo $! > {NohupDir}/dsh.pid && echo nohup-started";
+        var pathPrefix = !string.IsNullOrWhiteSpace(spec.NodeBinDir) ? $"export PATH={ShellQuote(spec.NodeBinDir)}:\"$PATH\"; " : "";
+        var cmd = $"mkdir -p {NohupDir} && ({pathPrefix}nohup {spec.ExecPrefix} web --host 127.0.0.1 --port {remotePort} --no-open > {NohupDir}/dsh-web.log 2>&1 & echo $! > {NohupDir}/dsh.pid) && echo nohup-started";
         var result = runner.Exec(cmd);
         if (!result.Contains("nohup-started"))
         {
@@ -246,14 +411,14 @@ WantedBy=default.target";
     /// <summary>停止远端 dsh（systemd 优先，回退 nohup kill）。</summary>
     public static void StopRemote(SshRunner runner, SshConnectionConfig cfg)
     {
-        try { runner.Exec($"systemctl --user stop {ServiceUnit} 2>/dev/null; rm -f ~/.config/systemd/user/{ServiceUnit}; systemctl --user daemon-reload 2>/dev/null", 30); } catch { }
+        try { runner.Exec($"systemctl --user stop {ServiceUnit} 2>/dev/null; rm -f ~/.config/systemd/user/{ServiceUnit} ~/.dsh-launcher/run-dsh.sh; systemctl --user daemon-reload 2>/dev/null", 30); } catch { }
         try { runner.Exec($"launchctl unload {LaunchAgentPath} 2>/dev/null; rm -f {LaunchAgentPath}", 30); } catch { }
         try { runner.Exec($"kill $(cat {NohupDir}/dsh.pid 2>/dev/null) 2>/dev/null; rm -f {NohupDir}/dsh.pid", 30); } catch { }
     }
 
     private static bool FileExists(SshRunner runner, string path)
     {
-        var r = runner.Exec($"test -f \"{path}\" && echo yes || echo no", 30).Trim();
+        var r = runner.Exec($"test -f {ShellQuote(path)} && echo yes || echo no", 30).Trim();
         return r == "yes";
     }
 }

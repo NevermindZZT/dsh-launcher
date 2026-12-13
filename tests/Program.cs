@@ -51,6 +51,27 @@ Check(
 Check(
     !DshStartupUrl.IsDshResponse(HttpStatusCode.OK, "unrelated app"),
     "reject unrelated 200 responses");
+// dsh 0.3.x replaced the plain-text 401 with an HTML connect page; a locked instance must
+// still count as ready, otherwise the launcher starts a duplicate and hits EADDRINUSE.
+Check(
+    DshStartupUrl.IsDshResponse(
+        HttpStatusCode.Unauthorized,
+        "<html><head><title>Connect to this Host</title></head><body>"
+        + "<form id=\"token-form\" action=\"./\" method=\"get\"><input id=\"token\" name=\"token\"></form>"
+        + "<dsh-device-pairing></dsh-device-pairing></body></html>"),
+    "identify the dsh 0.3 connect page as a locked instance");
+Check(
+    DshStartupUrl.IsDshResponse(HttpStatusCode.Unauthorized, "<div><dsh-device-pairing></dsh-device-pairing></div>"),
+    "identify the connect page by its device-pairing element");
+Check(
+    DshStartupUrl.IsDshResponse(HttpStatusCode.Unauthorized, "<form id=\"token-form\" action=\"./\"></form>"),
+    "identify the connect page by its token form");
+Check(
+    DshStartupUrl.IsDshResponse(HttpStatusCode.Unauthorized, "<h1>Connect to this Host</h1>"),
+    "identify the connect page by its heading");
+Check(
+    !DshStartupUrl.IsDshResponse(HttpStatusCode.Unauthorized, "<html><body>401 Unauthorized</body></html>"),
+    "reject unrelated 401 pages");
 Check(
     DshStartupUrl.Redact("http://127.0.0.1:3080/?token=abc")
         == "http://127.0.0.1:3080/?[redacted]",

@@ -9,6 +9,12 @@ internal static class DshStartupUrl
     private const string TokenParameter = "token";
     private const string UnauthorizedMarker = "dsh web authentication required";
 
+    /// <summary>
+    /// dsh 0.3.x answers an unauthenticated GET / with an HTML connect page instead of the
+    /// plain-text marker, so recognize the page's structural markup as well.
+    /// </summary>
+    private static readonly string[] ConnectPageMarkers = { "dsh-device-pairing", "token-form", "Connect to this Host" };
+
     public static bool HasToken(string? value)
         => Uri.TryCreate(value, UriKind.Absolute, out var uri) && TryGetToken(uri, out _);
 
@@ -69,7 +75,12 @@ internal static class DshStartupUrl
     public static bool IsDshResponse(HttpStatusCode status, string body)
     {
         if (status == HttpStatusCode.Unauthorized)
-            return body.Contains(UnauthorizedMarker, StringComparison.OrdinalIgnoreCase);
+        {
+            if (body.Contains(UnauthorizedMarker, StringComparison.OrdinalIgnoreCase)) return true;
+            foreach (var marker in ConnectPageMarkers)
+                if (body.Contains(marker, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
 
         return status == HttpStatusCode.OK
             && (body.Contains("__DSH_BOOT__", StringComparison.OrdinalIgnoreCase)
